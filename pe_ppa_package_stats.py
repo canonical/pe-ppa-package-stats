@@ -14,6 +14,9 @@ It prints summary tables and (by default) writes timestamped files per scan:
                                                    (only when the primary API captured it)
   - pe-ppa-package-counts_YYYYMMDD_HH:MM:SS.txt  : full text report + per-PPA package lists
 
+The PPA list analyzed is read from ppas.conf (next to this script, one
+"owner/archive" per line, '#' comments allowed) unless --ppas is given.
+
 Examples:
   ./pe_ppa_package_stats.py <user>
   ./pe_ppa_package_stats.py --anonymous -a
@@ -21,9 +24,11 @@ Examples:
   ./pe_ppa_package_stats.py -r                               # report phase (status as of today)
   ./pe_ppa_package_stats.py -r=20260101                      # historical report (status as of 2026-01-01)
   ./pe_ppa_package_stats.py --lastyear                       # last 4 quarters trend
+  ./pe_ppa_package_stats.py --lastyear -icq                  # ...plus the current, ongoing quarter
   ./pe_ppa_package_stats.py --last-n-quarters 8              # last 8 quarters trend
   ./pe_ppa_package_stats.py -r=20260101 --json               # historical report as JSON
   ./pe_ppa_package_stats.py -t -r                            # test mode: report using local CSV
+  ./pe_ppa_package_stats.py <user> --extra-ppas=ubuntu-xilinx/kria
 
 Exit status: 0 = success, 1 = nothing could be analyzed, 2 = finished but one
 or more PPAs were skipped/failed (other than being archived).
@@ -40,6 +45,7 @@ import csv
 from datetime import datetime
 import glob
 import json
+import logging
 import os
 import re
 import shutil
@@ -58,17 +64,7 @@ except ImportError as _exc:  # pragma: no cover - only hit without the dependenc
         "Install it with:  pip install launchpadlib"
     ) from _exc
 
-# --- The PPAs we used, as the built-in default set (override with --ppas) -----
-DEFAULT_PPAS = [
-    "canonical-nvidia/nvidia-desktop-edge",
-    "canonical-nvidia/vulkan-packages-nv-desktop",
-    "ubuntu-on-renesas/public-ppa",
-    "ubuntu-qcom-iot/qcom-ppa",
-    "ubuntu-xilinx/default",
-    "ubuntu-xilinx/gstreamer",
-    "ubuntu-xilinx/sdk",
-]
-
+PPA_CONFIG_NAME = "ppas.conf"
 KERNEL_RE = re.compile(r'^(linux($|-)|flash-kernel($|-))')
 BORDERLINE_RE = re.compile(r'(-modules$|^nvidia-graphics-drivers)')
 
@@ -78,6 +74,12 @@ CSV_DETAILS_NAME = "pe-ppa-package-details_{timestamp}.csv"
 META_NAME = "pe-ppa-package-meta_{timestamp}.json"
 ARCHIVE_NAME = "pe-ppa-package-archive_{timestamp}.json"
 TXT_NAME = "pe-ppa-package-counts_{timestamp}.txt"
+
+# Network calls (archive lookup, published-sources fetch) are retried this
+# many times with exponential backoff (RETRY_BASE_DELAY, doubling each time)
+# before a PPA is given up on as failed.
+RETRY_ATTEMPTS = 3
+RETRY_BASE_DELAY = 1.0
 
 # Cohesive carrier for Ubuntu-availability data passed into the report phase:
 #   info        - per-package availability dict (in-memory scans; None for CSV)
@@ -104,14 +106,68 @@ EXIT_OK = 0
 EXIT_NO_RESULTS = 1
 EXIT_PARTIAL = 2
 
+LOG = logging.getLogger(APP_NAME)
+
+
+class _PlainFormatter(logging.Formatter):
+    """INFO messages print as-is; WARNING+ get a "LEVEL: " prefix."""
+
+    def format(self, record):
+        message = record.getMessage()
+        if record.levelno == logging.INFO:
+            return message
+        return f"{record.levelname}: {message}"
+
+
+def configure_logging(quiet=False, verbose=False):
+    """Set up LOG to write to stderr at the level implied by the CLI flags."""
+    level = logging.DEBUG if verbose else logging.WARNING if quiet else logging.INFO
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(_PlainFormatter())
+    LOG.handlers[:] = [handler]
+    LOG.propagate = False
+    LOG.setLevel(level)
+
+
+def default_ppa_config_path():
+    """Return the default ppas.conf path, next to this script."""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), PPA_CONFIG_NAME)
+
+
+def load_ppa_list(path):
+    """Read PPA specs (one per line) from a plain-text config file.
+
+    Blank lines and anything from '#' onward are ignored. Raises OSError if
+    *path* cannot be read.
+    """
+    with open(path, encoding="utf-8") as fh:
+        lines = fh.readlines()
+    specs = []
+    for line in lines:
+        line = line.split("#", 1)[0].strip()
+        if line:
+            specs.append(line)
+    return specs
+
 
 # ---------------------------------------------------------------------------
 # Argument parsing
 # ---------------------------------------------------------------------------
+def _ppa_list_epilog(default_ppas_file):
+    """Build the epilog line(s) describing the ppas.conf-backed PPA list."""
+    header = (f"PPA list (read from {default_ppas_file} when --ppas is not "
+              "given; override the file with --ppas-file):")
+    try:
+        ppa_list = load_ppa_list(default_ppas_file)
+    except OSError as exc:
+        return f"{header}\n  <could not read {default_ppas_file}: {exc}>"
+    return header + "\n  " + "\n  ".join(ppa_list)
+
+
 def parse_args(argv):
     """Parse the command-line arguments in *argv* and return the namespace."""
-    epilog = "Default PPAs (used when --ppas is not given):\n  " + \
-             "\n  ".join(DEFAULT_PPAS)
+    default_ppas_file = default_ppa_config_path()
+    epilog = _ppa_list_epilog(default_ppas_file)
     p = argparse.ArgumentParser(
         prog="pe_ppa_package_stats.py",
         add_help=False,
@@ -126,8 +182,14 @@ def parse_args(argv):
                         "private PPAs). Omit only together with --anonymous.")
     p.add_argument("--ppas", metavar="owner/archive,...",
                    help="comma-separated list of PPAs to analyze, overriding the "
-                        "default set. Accepts 'owner/archive' or full "
-                        "launchpad.net PPA URLs.")
+                        f"list in {PPA_CONFIG_NAME}. Accepts 'owner/archive' or "
+                        "full launchpad.net PPA URLs.")
+    p.add_argument("--extra-ppas", metavar="owner/archive,...",
+                   help="comma-separated PPAs to add on top of the list in use "
+                        "(the ppas.conf list, or --ppas if given)")
+    p.add_argument("--ppas-file", default=default_ppas_file, metavar="PATH",
+                   help="plain-text PPA list to use instead of --ppas "
+                        f"(default: {default_ppas_file})")
     p.add_argument("--anonymous", action="store_true",
                    help="query anonymously (public PPAs only; private skipped)")
     p.add_argument("--outdir", default=".", metavar="DIR",
@@ -161,6 +223,11 @@ def parse_args(argv):
                         "(shorthand for --last-n-quarters 4)")
     p.add_argument("--last-n-quarters", type=int, default=None, metavar="N",
                    help="run quarterly reporting for the last N consecutive quarters")
+    p.add_argument("-icq", "--include-current-quarter", action="store_true",
+                   help="add one extra row for the current, ongoing quarter (not yet "
+                        "complete) on top of --lastyear/--last-year or "
+                        "--last-n-quarters, e.g. if today is Dec 3rd that row covers "
+                        "Oct 1st - Dec 3rd; labeled '[YYYYQN]' to mark it as in-progress")
     p.add_argument("-t", "--test", action="store_true",
                    help="test mode: reuse local scan CSV data instead of querying Launchpad")
     p.add_argument("--credentials-file", metavar="PATH",
@@ -168,6 +235,10 @@ def parse_args(argv):
                         "~/.cache/pe-ppa-package-stats/credentials-<user>.txt)")
     p.add_argument("--service-root", default="production", metavar="ROOT",
                    help="Launchpad service root (default: production)")
+    p.add_argument("--quiet", action="store_true",
+                   help="only log warnings/errors (suppress per-PPA progress)")
+    p.add_argument("--verbose", action="store_true",
+                   help="log extra detail (e.g. retried network calls)")
     args = p.parse_args(argv)
 
     if args.report and str(args.report).lower() in ("lastyear", "last-year"):
@@ -176,6 +247,11 @@ def parse_args(argv):
     if args.last_n_quarters is not None and args.last_n_quarters < 1:
         p.error("--last-n-quarters must be >= 1")
     if args.last_n_quarters is not None:
+        args.lastyear = True
+
+    # --include-current-quarter implies quarterly mode (defaulting to the last
+    # 4 complete quarters) if neither --lastyear nor --last-n-quarters was given.
+    if args.include_current_quarter and not args.lastyear:
         args.lastyear = True
 
     # Effective number of quarters for the quarterly report (default 4).
@@ -192,6 +268,8 @@ def parse_args(argv):
         p.error("provide LP_USER (a Launchpad username) or use --anonymous")
     if args.anonymous and args.lp_user:
         p.error("LP_USER and --anonymous are mutually exclusive")
+    if args.quiet and args.verbose:
+        p.error("--quiet and --verbose are mutually exclusive")
     return args
 
 
@@ -229,7 +307,7 @@ def login(args):
     time), then verifies and reports the authenticated identity.
     """
     if args.anonymous:
-        sys.stderr.write("Logging in anonymously (public PPAs only)...\n")
+        LOG.info("Logging in anonymously (public PPAs only)...")
         return Launchpad.login_anonymously(
             APP_NAME, service_root=args.service_root,
             launchpadlib_dir=_cache_base(), version="devel")
@@ -238,7 +316,7 @@ def login(args):
         _cache_base(), f"credentials-{args.lp_user}.txt")
 
     if os.path.exists(cred_path):
-        sys.stderr.write(f"Using cached Launchpad credentials: {cred_path}\n")
+        LOG.info("Using cached Launchpad credentials: %s", cred_path)
         creds = Credentials.load_from_path(cred_path)
     else:
         creds = Credentials(f"{APP_NAME} ({args.lp_user})")
@@ -266,7 +344,7 @@ def login(args):
         os.makedirs(os.path.dirname(cred_path), exist_ok=True)
         creds.save_to_path(cred_path)
         os.chmod(cred_path, 0o600)
-        sys.stderr.write(f"Saved credentials to {cred_path} (chmod 600)\n")
+        LOG.info("Saved credentials to %s (chmod 600)", cred_path)
 
     cache = os.path.join(_cache_base(), "http-cache")
     lp = Launchpad(creds, None, None, service_root=args.service_root,
@@ -274,14 +352,37 @@ def login(args):
     try:
         who = lp.me.name
         if who != args.lp_user:
-            sys.stderr.write(f"WARNING: token belongs to '{who}', not "
-                             f"'{args.lp_user}'. Continuing anyway.\n")
+            LOG.warning("token belongs to '%s', not '%s'. Continuing anyway.",
+                        who, args.lp_user)
         else:
-            sys.stderr.write(f"Authenticated as '{who}'.\n")
+            LOG.info("Authenticated as '%s'.", who)
     # Identity check is best-effort; any failure must not abort the run.
     except Exception as exc:  # pylint: disable=broad-exception-caught
-        sys.stderr.write(f"WARNING: could not verify identity: {exc}\n")
+        LOG.warning("could not verify identity: %s", exc)
     return lp
+
+
+# ---------------------------------------------------------------------------
+# Network retry helper
+# ---------------------------------------------------------------------------
+def with_retries(func, description, attempts=RETRY_ATTEMPTS, base_delay=RETRY_BASE_DELAY):
+    """Call *func* (a no-arg callable), retrying on exception with backoff.
+
+    Retries up to *attempts* times total, doubling *base_delay* each time,
+    logging a warning before each retry. Re-raises the last exception if
+    every attempt fails.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            return func()
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            if attempt == attempts:
+                raise
+            delay = base_delay * (2 ** (attempt - 1))
+            LOG.warning("%s: attempt %d/%d failed (%s); retrying in %.0fs...",
+                        description, attempt, attempts, exc, delay)
+            time.sleep(delay)
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 # ---------------------------------------------------------------------------
@@ -310,22 +411,24 @@ def _analyze_one(lp, spec, include_archived):
     owner, archive = spec.split("/", 1)
     ref = f"~{owner}/ubuntu/{archive}"
     try:
-        arch = lp.archives.getByReference(reference=ref)
+        arch = with_retries(lambda: lp.archives.getByReference(reference=ref),
+                             f"{spec}: lookup")
     # Network/API lookups can raise many unrelated error types; skip on any.
     except Exception as exc:  # pylint: disable=broad-exception-caught
-        sys.stderr.write(f"WARNING: {spec}: lookup failed: {exc}\n")
+        LOG.warning("%s: lookup failed: %s", spec, exc)
         return None, f"lookup failed: {exc}"
     if arch is None:
-        sys.stderr.write(f"WARNING: {spec}: not found or no access; skipping\n")
+        LOG.warning("%s: not found or no access; skipping", spec)
         return None, "not found or no access"
     try:
         display = arch.displayname or ""
         archived = "(archived)" in display.lower()
         private = bool(arch.private)
         if archived and not include_archived:
-            sys.stderr.write(f"SKIP (archived): {spec}\n")
+            LOG.info("SKIP (archived): %s", spec)
             return None, "archived"
-        pubs = arch.getPublishedSources(status="Published")
+        pubs = with_retries(lambda: arch.getPublishedSources(status="Published"),
+                             f"{spec}: fetch")
         versions = {}
         dates = {}
         for p in pubs:
@@ -337,7 +440,7 @@ def _analyze_one(lp, spec, include_archived):
         names = sorted(versions.keys())
     # Network/API fetch can raise many unrelated error types; skip on any.
     except Exception as exc:  # pylint: disable=broad-exception-caught
-        sys.stderr.write(f"WARNING: {spec}: fetch failed: {exc}\n")
+        LOG.warning("%s: fetch failed: %s", spec, exc)
         return None, f"fetch failed: {exc}"
 
     kernel = [n for n in names if KERNEL_RE.match(n)]
@@ -347,7 +450,7 @@ def _analyze_one(lp, spec, include_archived):
         label += " (archived)"
     elif private:
         label += " (private)"
-    sys.stderr.write(f"OK {spec}: non-kernel={len(nonkernel)} kernel={len(kernel)}\n")
+    LOG.info("OK %s: non-kernel=%d kernel=%d", spec, len(nonkernel), len(kernel))
     return {
         "spec": spec, "label": label, "private": private, "archived": archived,
         "kernel": kernel, "nonkernel": nonkernel,
@@ -1345,8 +1448,18 @@ def _rel_counts(rels):
     return older, same, newer, only
 
 
-_PER_PPA_HDR = (f"  {'PPA':<45} | {'Non-Kernel':<10} | {'PPA older':<9} | {'PPA same':<8} | "
-                f"{'PPA newer':<9} | {'PPA only':<8} | {'Kernel':<7}")
+_PCT_COL_WIDTH = 14
+
+
+def _pct_cell(count, total):
+    """Format a 'PER-PPA BREAKDOWN' cell as 'count (pct%)', pct relative to *total*."""
+    pct = (count / total * 100) if total else 0.0
+    return f"{count} ({pct:.1f}%)"
+
+
+_PER_PPA_HDR = (f"  {'PPA':<45} | {'Non-Kernel':<10} | {'PPA older':<{_PCT_COL_WIDTH}} | "
+                f"{'PPA same':<{_PCT_COL_WIDTH}} | {'PPA newer':<{_PCT_COL_WIDTH}} | "
+                f"{'PPA only':<{_PCT_COL_WIDTH}} | {'Kernel':<7}")
 
 
 def _rep_date_str(is_historical, target_dt):
@@ -1408,18 +1521,26 @@ def _aggregate_csv_items(rows, rel_fn):
 
 
 def _write_per_ppa_breakdown(per_ppa, with_ubuntu=True):
-    """Write the shared PER-PPA BREAKDOWN table."""
+    """Write the shared PER-PPA BREAKDOWN table.
+
+    Each older/same/newer/only count is shown with its percentage of that
+    PPA's own non-kernel package count (not the cross-PPA total).
+    """
     sys.stdout.write("\n=== PER-PPA BREAKDOWN ===\n\n")
     sys.stdout.write(_PER_PPA_HDR + "\n")
     sys.stdout.write("  " + "-" * (len(_PER_PPA_HDR) - 2) + "\n")
     for e in per_ppa:
+        nk = e["non_kernel"]
         if with_ubuntu:
-            sys.stdout.write(f"  {e['ppa']:<45} | {e['non_kernel']:^10} | {e['ppa_older']:^9} | "
-                             f"{e['ppa_same']:^8} | {e['ppa_newer']:^9} | {e['ppa_only']:^8} | "
-                             f"{e['kernel']:^7}\n")
+            older = _pct_cell(e["ppa_older"], nk)
+            same = _pct_cell(e["ppa_same"], nk)
+            newer = _pct_cell(e["ppa_newer"], nk)
+            only = _pct_cell(e["ppa_only"], nk)
         else:
-            sys.stdout.write(f"  {e['ppa']:<45} | {e['non_kernel']:^10} | {'N/A':^9} | "
-                             f"{'N/A':^8} | {'N/A':^9} | {'N/A':^8} | {e['kernel']:^7}\n")
+            older = same = newer = only = "N/A"
+        sys.stdout.write(f"  {e['ppa']:<45} | {nk:^10} | {older:^{_PCT_COL_WIDTH}} | "
+                         f"{same:^{_PCT_COL_WIDTH}} | {newer:^{_PCT_COL_WIDTH}} | "
+                         f"{only:^{_PCT_COL_WIDTH}} | {e['kernel']:^7}\n")
 
 
 def _write_overlap_section(shared):
@@ -1518,10 +1639,10 @@ def _write_memory_overall(series, stats, with_ubuntu):
     sys.stdout.write(f"  {'Distinct Non-Kernel Packages:':<36} {stats['g_nk']:>5}\n")
     sys.stdout.write(f"  {'Distinct Kernel Packages:':<36} {stats['g_k']:>5}\n")
     if with_ubuntu:
-        for label, key in ((f"PPA older than Ubuntu ({series}):", "older"),
-                           (f"PPA same as Ubuntu ({series}):", "same"),
-                           (f"PPA newer than Ubuntu ({series}):", "newer"),
-                           (f"PPA only (NOT in Ubuntu {series}):", "only")):
+        for label, key in ((f"PPA older than archive ({series}):", "older"),
+                           (f"PPA same as archive ({series}):", "same"),
+                           (f"PPA newer than archive ({series}):", "newer"),
+                           (f"PPA only (NOT in archive {series}):", "only")):
             val = stats[key]
             pct = (val / dist * 100) if dist else 0
             sys.stdout.write(f"  {label:<36} {val:>5} ({pct:>5.1f}%)\n")
@@ -1641,10 +1762,10 @@ def _write_csv_overall(series, stats):
         ("Analyzed PPAs:", stats["analyzed_ppas"], None),
         ("Distinct Non-Kernel Packages:", total, None),
         ("Distinct Kernel Packages:", len(stats["kernel_names"]), None),
-        (f"PPA older than Ubuntu ({series}):", stats["older"], "pct"),
-        (f"PPA same as Ubuntu ({series}):", stats["same"], "pct"),
-        (f"PPA newer than Ubuntu ({series}):", stats["newer"], "pct"),
-        (f"PPA only (NOT in Ubuntu {series}):", stats["only"], "pct"),
+        (f"PPA older than archive ({series}):", stats["older"], "pct"),
+        (f"PPA same as archive ({series}):", stats["same"], "pct"),
+        (f"PPA newer than archive ({series}):", stats["newer"], "pct"),
+        (f"PPA only (NOT in archive {series}):", stats["only"], "pct"),
     )
     sys.stdout.write("\n=== OVERALL METRICS ===\n\n")
     for label, value, kind in labels:
@@ -1720,7 +1841,7 @@ def _report_from_csv(csv_path, series="stonking", target_date_str="today", as_js
 
 
 def get_last_n_quarters(n=4, now_dt=None):
-    """Return list of dicts for the last *n* consecutive quarters before now_dt."""
+    """Return list of dicts for the last *n* consecutive (complete) quarters before now_dt."""
     if now_dt is None:
         now_dt = datetime.now()
     year = now_dt.year
@@ -1737,16 +1858,44 @@ def get_last_n_quarters(n=4, now_dt=None):
     q_list.reverse()
 
     quarters_info = []
+    q_starts = {1: (1, 1), 2: (4, 1), 3: (7, 1), 4: (10, 1)}
     q_ends = {1: (3, 31), 2: (6, 30), 3: (9, 30), 4: (12, 31)}
     for y, q in q_list:
+        m_start, d_start = q_starts[q]
         m_end, d_end = q_ends[q]
         end_dt = datetime(y, m_end, d_end, 23, 59, 59)
         quarters_info.append({
             "label": f"{y}Q{q}",
+            "start_dt": datetime(y, m_start, d_start),
             "end_dt": end_dt,
             "series": get_devel_series_for_date(end_dt),
+            "partial": False,
         })
     return quarters_info
+
+
+def get_current_quarter_partial(now_dt=None):
+    """Return a quarter-info dict for the current, still-in-progress quarter.
+
+    Unlike get_last_n_quarters() (complete quarters only), this represents the
+    quarter happening right now: its 'end' is the current moment, not the
+    quarter's calendar end date, so the comparison reflects "status as of
+    today" rather than a full quarter's worth of data. The label is bracketed
+    (e.g. '[2026Q4]') to mark it as not yet complete.
+    """
+    if now_dt is None:
+        now_dt = datetime.now()
+    q = (now_dt.month - 1) // 3 + 1
+    q_starts = {1: (1, 1), 2: (4, 1), 3: (7, 1), 4: (10, 1)}
+    m_start, d_start = q_starts[q]
+    start_dt = datetime(now_dt.year, m_start, d_start)
+    return {
+        "label": f"[{now_dt.year}Q{q}]",
+        "start_dt": start_dt,
+        "end_dt": now_dt,
+        "series": get_devel_series_for_date(now_dt),
+        "partial": True,
+    }
 
 
 def get_last_4_quarters(now_dt=None):
@@ -1807,6 +1956,8 @@ def _one_quarter_metrics(csv_path, q, udata):
         "end_dt_str": end_dt.strftime("%Y-%m-%d"), "total_nk": len(distinct),
         "c_older": counts[0], "c_same": counts[1], "c_newer": counts[2], "c_only": counts[3],
         "total_k": len({it[0]["Package"] for it in k_items}),
+        "partial": q.get("partial", False),
+        "start_dt_str": q["start_dt"].strftime("%Y-%m-%d") if q.get("start_dt") else None,
     }
 
 
@@ -1821,7 +1972,7 @@ def _quarter_metrics(csv_path, quarters, udata=None):
     return [_one_quarter_metrics(csv_path, q, udata) for q in quarters]
 
 
-def _quarters_report_doc(csv_path, n, cov, q_metrics):
+def _quarters_report_doc(csv_path, n, cov, q_metrics, include_current_quarter=False):
     """Build the JSON document for the N-quarter trend report."""
     return {
         "tool": APP_NAME,
@@ -1829,11 +1980,14 @@ def _quarters_report_doc(csv_path, n, cov, q_metrics):
         "execution_date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "mode": "last_quarters",
         "quarters_count": n,
+        "include_current_quarter": bool(include_current_quarter),
         "source_csv": os.path.basename(csv_path),
         "ubuntu_coverage": cov,
         "quarters": [
             {
                 "quarter": m["label"],
+                "partial": m["partial"],
+                "period_start": m["start_dt_str"],
                 "ubuntu_series": m["series"],
                 "series_source": m["series_source"],
                 "as_of_date": m["end_dt_str"],
@@ -1849,14 +2003,15 @@ def _quarters_report_doc(csv_path, n, cov, q_metrics):
     }
 
 
-def _quarters_report_text(csv_path, n, cov, q_metrics):
+def _quarters_report_text(csv_path, n, cov, q_metrics, include_current_quarter=False):
     """Build the plain-text N-quarter trend report string."""
     hdr = (f"  {'Quarter':<10} | {'Ubuntu Series':<15} | {'Source':<11} | {'Non-Kernel':<10} | "
            f"{'PPA older':<9} | {'PPA same':<8} | {'PPA newer':<9} | {'PPA only':<8} | {'Kernel':<7}")
+    mode_suffix = " + Current Quarter (in progress)" if include_current_quarter else ""
     lines = [
         "=" * 95,
         "REPORTING PHASE",
-        f"(Mode: Last {n} Consecutive Quarters, Source: {os.path.basename(csv_path)})",
+        f"(Mode: Last {n} Consecutive Quarters{mode_suffix}, Source: {os.path.basename(csv_path)})",
         f"Execution date: {datetime.now().strftime('%Y-%m-%d - %H:%M:%S')}",
         (f"Ubuntu arrival-date coverage: {cov['with_arrival_date']}/{cov['available_in_ubuntu']} "
          f"available ({cov['date_coverage_pct_of_available']:.1f}%)"),
@@ -1873,19 +2028,33 @@ def _quarters_report_text(csv_path, n, cov, q_metrics):
         lines.append(f"  {m['label']:<10} | {m['series']:<15} | {m['series_source']:<11} | "
                      f"{m['total_nk']:^10} | {m['c_older']:^9} | {m['c_same']:^8} | "
                      f"{m['c_newer']:^9} | {m['c_only']:^8} | {m['total_k']:^7}")
+    partial_notes = [
+        f"NOTE: {m['label']} is the current, ongoing quarter (not yet complete) "
+        f"- covers {m['start_dt_str']} through {m['end_dt_str']} (today)."
+        for m in q_metrics if m["partial"]
+    ]
+    if partial_notes:
+        lines.append("")
+        lines.extend(partial_notes)
     lines.append("=" * 95)
     lines.append("")
     return "\n".join(lines) + "\n"
 
 
-def build_last_quarters_report(csv_path, n=4, outdir=".", write_files=True, as_json=False):
+def build_last_quarters_report(csv_path, n=4, outdir=".", write_files=True, as_json=False,
+                               include_current_quarter=False):
     """Build and print an N-quarter comparison report from a detailed CSV file.
 
     Loads the latest multi-series archive side-car (if any) from *outdir* so each
     quarter can be compared against its own development series when covered.
+    When *include_current_quarter* is set, one extra row is appended for the
+    current, still-in-progress quarter (labeled '[YYYYQN]'; see
+    get_current_quarter_partial()).
     """
     quarters = get_last_n_quarters(n)
     n = len(quarters)
+    if include_current_quarter:
+        quarters = quarters + [get_current_quarter_partial()]
     cov = _csv_ubuntu_coverage(csv_path)
 
     if not _has_ubuntu_dates_in_csv(csv_path):
@@ -1896,7 +2065,9 @@ def build_last_quarters_report(csv_path, n=4, outdir=".", write_files=True, as_j
     q_metrics = _quarter_metrics(csv_path, quarters, udata)
 
     if as_json:
-        out = json.dumps(_quarters_report_doc(csv_path, n, cov, q_metrics), indent=2) + "\n"
+        out = json.dumps(
+            _quarters_report_doc(csv_path, n, cov, q_metrics, include_current_quarter),
+            indent=2) + "\n"
         sys.stdout.write(out)
         if write_files:
             report_path = os.path.join(outdir, "pe-ppa-package-report_lastquarters.json")
@@ -1905,7 +2076,7 @@ def build_last_quarters_report(csv_path, n=4, outdir=".", write_files=True, as_j
             sys.stderr.write(f"Wrote quarterly JSON report: {report_path}\n")
         return out
 
-    out = _quarters_report_text(csv_path, n, cov, q_metrics)
+    out = _quarters_report_text(csv_path, n, cov, q_metrics, include_current_quarter)
     sys.stdout.write(out)
     if write_files:
         report_path = os.path.join(outdir, "pe-ppa-package-report_lastquarters.txt")
@@ -1928,7 +2099,8 @@ def run_report_phase(args, results=None, ubuntu_info=None):
         sys.stderr.write(f"Loading report data for quarterly report from CSV: {latest_csv}\n")
         return build_last_quarters_report(
             latest_csv, n=getattr(args, "quarters_n", 4),
-            outdir=args.outdir, write_files=not args.no_files, as_json=as_json)
+            outdir=args.outdir, write_files=not args.no_files, as_json=as_json,
+            include_current_quarter=getattr(args, "include_current_quarter", False))
 
     target_date_str = getattr(args, "report", "today") or "today"
     target_dt = parse_target_date(target_date_str)
@@ -2094,6 +2266,7 @@ def load_local_scan_results(outdir="."):
 def main(argv):
     """Run the scan and/or report phases based on command line flags."""
     args = parse_args(argv)
+    configure_logging(quiet=args.quiet, verbose=args.verbose)
 
     run_scan = args.scan or args.all or (not args.scan and not args.report and not args.all)
     run_report = bool(args.report) or args.lastyear or args.all or (not args.scan and not args.report and not args.all)
@@ -2115,17 +2288,24 @@ def main(argv):
             try:
                 results, local_ub_info, latest_csv = load_local_scan_results(args.outdir)
                 csv_filename = os.path.basename(latest_csv)
-                sys.stderr.write(
-                    f"Started in test mode, using last CSV file content ({csv_filename}) as input, not scanning Launchpad for latest data.\n"
-                )
+                LOG.info("Started in test mode, using last CSV file content (%s) as "
+                         "input, not scanning Launchpad for latest data.", csv_filename)
                 if not args.no_ubuntu_check and local_ub_info:
                     ubuntu_info = local_ub_info
             except FileNotFoundError as exc:
                 sys.exit(f"ERROR: {exc}")
         else:
-            raw = args.ppas.split(",") if args.ppas else DEFAULT_PPAS
+            if args.ppas:
+                ppa_list = args.ppas.split(",")
+            else:
+                try:
+                    ppa_list = load_ppa_list(args.ppas_file)
+                except OSError as exc:
+                    sys.exit(f"ERROR: could not read PPA list file {args.ppas_file!r}: {exc}")
+            if args.extra_ppas:
+                ppa_list = ppa_list + args.extra_ppas.split(",")
             try:
-                specs = [normalize_ppa(s) for s in raw if s.strip()]
+                specs = [normalize_ppa(s) for s in ppa_list if s.strip()]
             except ValueError as exc:
                 sys.exit(f"ERROR: {exc}")
             if not specs:
@@ -2134,7 +2314,7 @@ def main(argv):
             lp = login(args)
             results, skipped = analyze(lp, specs, args.include_archived)
             if not results:
-                sys.stderr.write("No PPAs could be analyzed.\n")
+                LOG.warning("No PPAs could be analyzed.")
                 return EXIT_NO_RESULTS
 
         ubuntu_info = render_and_write(args, results, skipped, lp=None if args.test else lp, ubuntu_info=ubuntu_info)

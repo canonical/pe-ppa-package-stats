@@ -87,6 +87,7 @@ The tool runs up to two phases — a **GATHERING** (scan) phase and a
                    -r=YYYYMMDD           -> historical (auto dev series)
                    --lastyear            -> last 4 quarters trend
                    --last-n-quarters N   -> last N quarters trend
+                   -icq                  -> (+ one more row: current, in-progress quarter)
                                 |
                                 v
                  compare PPA vs Ubuntu archive, per source package:
@@ -154,15 +155,29 @@ pip install -r requirements.txt
 # Public PPAs only, no auth, custom PPA list:
 ./pe_ppa_package_stats.py --anonymous --ppas=ubuntu-xilinx/default,ubuntu-xilinx/sdk
 
+# Add a PPA on top of the ppas.conf list instead of replacing it:
+./pe_ppa_package_stats.py <user> --extra-ppas=ubuntu-xilinx/kria
+
 # Write report files to a specific directory:
 ./pe_ppa_package_stats.py <user> --outdir=/tmp/report
 
 # Print the distinct-across-all-PPAs count as well:
 ./pe_ppa_package_stats.py <user> --global-unique
 
+# Quarterly trend, plus the current (still in-progress) quarter as an extra row:
+./pe_ppa_package_stats.py --lastyear -icq
+
 # Machine-readable JSON on stdout (files still written unless --no-files):
 ./pe_ppa_package_stats.py <user> --json > counts.json
 ```
+
+### The PPA list (`ppas.conf`)
+
+The PPAs to analyze (used whenever `--ppas` is not given) live in a plain-text
+config file, **`ppas.conf`**, next to the script: one `owner/archive` per line,
+blank lines and `#` comments ignored. Edit that file to add/remove PPAs — no
+need to touch the script. Override its location with `--ppas-file PATH`, or
+add PPAs on top of whichever list is in effect with `--extra-ppas`.
 
 ### Options
 
@@ -172,10 +187,13 @@ pip install -r requirements.txt
 | `-r [YYYYMMDD]`, `--report[=YYYYMMDD]` | Run report phase: print statistics as of today, or historical status as of `YYYYMMDD` (e.g. `-r=20260101`); automatically uses the Ubuntu release in development on that date unless `--ubuntu-series` is specified. |
 | `--lastyear`, `--last-year` | Quarterly report comparing the last 4 consecutive quarters (shorthand for `--last-n-quarters 4`). |
 | `--last-n-quarters N` | Quarterly report comparing the last `N` consecutive quarters. |
+| `-icq`, `--include-current-quarter` | Add one extra row for the current, still-in-progress quarter on top of `--lastyear`/`--last-year` or `--last-n-quarters` (implies `--lastyear` if neither is given). Labeled `[YYYYQN]` and covers the quarter's start date through today, e.g. `2026-10-01` through `2026-12-03`. |
 | `-a`, `--all` | Run scan phase followed by report phase (default behavior). |
 | `-t`, `--test` | Test mode: reuse latest local CSV scan data instead of querying Launchpad. |
 | `LP_USER` | Launchpad user to authenticate as (required unless `--anonymous` or `--report`). |
-| `--ppas owner/archive,...` | Comma-separated PPAs to analyze (overrides the default set). Accepts `owner/archive` or full PPA URLs. |
+| `--ppas owner/archive,...` | Comma-separated PPAs to analyze (overrides the `ppas.conf` list). Accepts `owner/archive` or full PPA URLs. |
+| `--extra-ppas owner/archive,...` | Comma-separated PPAs to add on top of the list in use (the `ppas.conf` list, or `--ppas` if given). |
+| `--ppas-file PATH` | Plain-text PPA list to use instead of `--ppas` (default: `ppas.conf` next to the script). |
 | `--anonymous` | Query anonymously (public PPAs only; private ones are skipped). |
 | `--outdir DIR` | Directory for the output files (default: current directory). |
 | `--no-files` | Only print to stdout; do not write the csv/txt files. |
@@ -186,10 +204,13 @@ pip install -r requirements.txt
 | `--json` | Emit machine-readable JSON to stdout instead of tables (works for the scan phase and for report/historical/quarterly reports). |
 | `--credentials-file PATH` | Where to cache/load the OAuth token. |
 | `--service-root ROOT` | Launchpad service root (default: `production`). |
-| `-h`, `--help` | Show help and exit. |
+| `--quiet` | Only log warnings/errors (suppress per-PPA scan progress). |
+| `--verbose` | Log extra detail, such as retried network calls. |
+| `-h`, `--help` | Show help and exit (also lists the current `ppas.conf` contents). |
 
-If `--ppas` is omitted, a built-in default set is used (see `DEFAULT_PPAS` in the
-script, documented in `instruction_PE-PPA-stats.md` §1).
+Network calls to Launchpad during the scan phase (archive lookup,
+published-sources fetch) are retried automatically (3 attempts, exponential
+backoff) before a PPA is reported as failed.
 
 ### Exit codes
 
@@ -227,6 +248,7 @@ match the single-file CLI's shape).
 | File | Purpose |
 | --- | --- |
 | `pe_ppa_package_stats.py` | The CLI tool. |
+| `ppas.conf` | The PPA list analyzed by default (one `owner/archive` per line). |
 | `test_pe_ppa_package_stats.py` | Unit tests (stdlib `unittest`). |
 | `.pylintrc` | Pylint configuration keeping both files at 10/10. |
 | `requirements.txt` | Runtime dependency pin. |

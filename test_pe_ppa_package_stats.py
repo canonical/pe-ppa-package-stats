@@ -99,6 +99,67 @@ class NormalizePpaTests(unittest.TestCase):
             pps.normalize_ppa("not-a-valid-ppa-spec")
 
 
+class LoadPpaListTests(unittest.TestCase):
+    def test_parses_comments_and_blank_lines(self):
+        import os
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as fh:
+            fh.write("# header comment\n\nme/one\n  me/two  # inline comment\n\n")
+            path = fh.name
+        try:
+            self.assertEqual(pps.load_ppa_list(path), ["me/one", "me/two"])
+        finally:
+            os.remove(path)
+
+    def test_missing_file_raises_oserror(self):
+        with self.assertRaises(OSError):
+            pps.load_ppa_list("/nonexistent/ppas.conf")
+
+    def test_default_config_path_is_ppas_conf_next_to_script(self):
+        import os
+        path = pps.default_ppa_config_path()
+        self.assertEqual(os.path.basename(path), "ppas.conf")
+        self.assertEqual(os.path.dirname(path), os.path.dirname(os.path.abspath(pps.__file__)))
+
+
+class WithRetriesTests(unittest.TestCase):
+    def test_succeeds_without_retry(self):
+        calls = []
+
+        def func():
+            calls.append(1)
+            return "ok"
+
+        with redirect_stderr(io.StringIO()):
+            result = pps.with_retries(func, "test", attempts=3, base_delay=0)
+        self.assertEqual(result, "ok")
+        self.assertEqual(len(calls), 1)
+
+    def test_retries_then_succeeds(self):
+        attempts = {"n": 0}
+
+        def func():
+            attempts["n"] += 1
+            if attempts["n"] < 2:
+                raise RuntimeError("boom")
+            return "ok"
+
+        err = io.StringIO()
+        with redirect_stderr(err):
+            result = pps.with_retries(func, "test", attempts=3, base_delay=0)
+        self.assertEqual(result, "ok")
+        self.assertEqual(attempts["n"], 2)
+        self.assertIn("retrying", err.getvalue())
+
+    def test_raises_after_exhausting_attempts(self):
+        def func():
+            raise RuntimeError("boom")
+
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(RuntimeError):
+                pps.with_retries(func, "test", attempts=2, base_delay=0)
+
+
 class AnalyzeTests(unittest.TestCase):
     def test_kernel_split_and_dedup(self):
         lp = make_lp({"me/ppa": FakeArchive(
@@ -439,6 +500,58 @@ class PhaseFlagsAndReportTests(unittest.TestCase):
         self.assertEqual([q["label"] for q in qs],
                          ["2025Q3", "2025Q4", "2026Q1", "2026Q2"])
         self.assertEqual(len(pps.get_last_n_quarters(6, now_dt=datetime(2026, 8, 17))), 6)
+        self.assertFalse(any(q["partial"] for q in qs))
+
+    def test_include_current_quarter_flag(self):
+        a = pps.parse_args(["--include-current-quarter"])
+        self.assertTrue(a.lastyear)
+        self.assertTrue(a.include_current_quarter)
+        a2 = pps.parse_args(["-icq", "--last-n-quarters", "2"])
+        self.assertTrue(a2.lastyear)
+        self.assertTrue(a2.include_current_quarter)
+        self.assertEqual(a2.quarters_n, 2)
+        a3 = pps.parse_args(["--lastyear"])
+        self.assertFalse(a3.include_current_quarter)
+
+    def test_get_current_quarter_partial(self):
+        from datetime import datetime
+        q = pps.get_current_quarter_partial(now_dt=datetime(2026, 12, 3))
+        self.assertEqual(q["label"], "[2026Q4]")
+        self.assertTrue(q["partial"])
+        self.assertEqual(q["start_dt"], datetime(2026, 10, 1))
+        self.assertEqual(q["end_dt"], datetime(2026, 12, 3))
+
+    def test_quarterly_report_with_current_quarter(self):
+        import csv
+        import os
+        import tempfile
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_path = os.path.join(tmpdir, "pe-ppa-package-details_20260810_120000.csv")
+            with open(csv_path, "w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                w.writerow(["PPA", "Package", "Type", "Version in PPA", "Date/Time arrived in PPA", "Version in Ubuntu stonking", "Date/Time arrived in Ubuntu stonking", "Comparison (PPA vs Archive)"])
+                w.writerow(["ppa1", "pkg-a", "non-kernel", "1.0", "2025-01-01 10:00:00", "2.0", "2025-02-01 10:00:00", "PPA older"])
+
+            with io.StringIO() as buf, redirect_stderr(io.StringIO()):
+                with redirect_stdout(buf):
+                    pps.build_last_quarters_report(
+                        csv_path, outdir=tmpdir, write_files=False,
+                        include_current_quarter=True)
+                out = buf.getvalue()
+            self.assertIn("Current Quarter (in progress)", out)
+            self.assertIn("is the current, ongoing quarter (not yet complete)", out)
+            self.assertRegex(out, r"\[\d{4}Q[1-4]\]")
+
+            with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                out_json = pps.build_last_quarters_report(
+                    csv_path, outdir=tmpdir, write_files=False,
+                    include_current_quarter=True, as_json=True)
+            doc = json.loads(out_json)
+            self.assertTrue(doc["include_current_quarter"])
+            self.assertTrue(doc["quarters"][-1]["partial"])
+            self.assertIsNotNone(doc["quarters"][-1]["period_start"])
+            self.assertFalse(doc["quarters"][0]["partial"])
 
     def test_ubuntu_date_coverage(self):
         all_nk = ["a", "b", "c"]

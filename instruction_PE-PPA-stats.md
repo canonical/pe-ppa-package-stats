@@ -17,7 +17,7 @@ get fresh numbers. See `README.md` for a quick start.
 A list of PPAs as `owner/archive` pairs (the `~owner` and the
 `+archive/ubuntu/<archive>` name from the Launchpad URL).
 
-Default set (built into the script as `DEFAULT_PPAS`; override with `--ppas`):
+PPA list (read from `ppas.conf`, next to the script, unless `--ppas` is given):
 
 ```
 canonical-nvidia/nvidia-desktop-edge
@@ -29,6 +29,14 @@ ubuntu-xilinx/gstreamer
 ubuntu-xilinx/sdk
 ```
 
+`ppas.conf` is a plain-text file: one `owner/archive` per line, blank lines
+and anything from `#` onward ignored. Edit it directly to add/remove PPAs, or:
+- `--ppas owner/archive,...` to use a different list for one run (does not
+  touch the file),
+- `--extra-ppas owner/archive,...` to add PPAs on top of whichever list is in
+  effect (the file, or `--ppas` if given),
+- `--ppas-file PATH` to point at a different config file altogether.
+
 Notes on URLs:
 - A PPA URL looks like `https://launchpad.net/~OWNER/+archive/ubuntu/ARCHIVE`
   → use `OWNER/ARCHIVE`. The script also accepts full URLs and
@@ -38,7 +46,7 @@ Notes on URLs:
   a team's archives: `https://api.launchpad.net/devel/~OWNER/ppas`.
 - **Private PPAs** are not readable anonymously; they require authenticated
   access — see §8. (The current default set is all public; add private PPAs via
-  `--ppas` or `DEFAULT_PPAS`.)
+  `--ppas`, `--extra-ppas`, or `ppas.conf`.)
 
 ---
 
@@ -109,14 +117,17 @@ curl-based one-shot prototype.
 
 Key pieces (see the source for detail):
 - `KERNEL_RE` / `BORDERLINE_RE` — the classification regexes (§2).
-- `DEFAULT_PPAS` — the built-in PPA set (§1); override with `--ppas`.
+- `load_ppa_list()` / `ppas.conf` — the PPA list (§1); override with `--ppas`,
+  `--extra-ppas`, or `--ppas-file`.
 - `normalize_ppa()` — accepts `owner/archive`, `~owner/archive`,
   `~owner/ubuntu/archive`, or a full PPA URL.
 - `login()` — anonymous or cached-OAuth login (§8).
+- `with_retries()` — retries archive lookups/fetches with backoff before a
+  PPA is reported as failed.
 - `analyze()` / `_analyze_one()` — per-PPA fetch, archived/private handling,
   kernel split, borderline flagging.
 - `check_ubuntu_availability()` — checks non-kernel package availability against the Ubuntu archive (prefers Launchpad API, falls back to `rmadison` CLI, then web madison API).
-- `run_report_phase()` — calculates and prints summary statistics, Ubuntu archive coverage %, per-PPA metrics, and package overlap.
+- `run_report_phase()` — calculates and prints summary statistics, archive coverage %, per-PPA metrics (each with its share of that PPA's non-kernel total), and package overlap.
 - `build_table()` / `write_csv()` / `write_details_csv()` / `build_txt()` / `build_json()` — rendering.
 - `global_unique_counts()` — distinct-across-all-PPAs counts.
 - `_exit_code()` — maps skipped PPAs to a process exit code (§6).
@@ -139,6 +150,9 @@ python3 -m unittest test_pe_ppa_package_stats -v
 # Public PPAs only, no auth, custom PPA list:
 ./pe_ppa_package_stats.py --anonymous --ppas=ubuntu-xilinx/default,ubuntu-xilinx/sdk
 
+# Add a PPA on top of the ppas.conf list instead of replacing it:
+./pe_ppa_package_stats.py <user> --extra-ppas=ubuntu-xilinx/kria
+
 # Write the report files to a specific directory:
 ./pe_ppa_package_stats.py <user> --outdir=/tmp/report
 
@@ -149,9 +163,10 @@ python3 -m unittest test_pe_ppa_package_stats -v
 ./pe_ppa_package_stats.py <user> --json > counts.json
 ```
 
-Options: `--ppas owner/archive,...`, `--anonymous`, `--outdir DIR`, `--no-files`,
+Options: `--ppas owner/archive,...`, `--extra-ppas owner/archive,...`,
+`--ppas-file PATH`, `--anonymous`, `--outdir DIR`, `--no-files`,
 `--include-archived`, `--global-unique`, `--json`, `--credentials-file PATH`,
-`--service-root ROOT`, `-h/--help`.
+`--service-root ROOT`, `--quiet`, `--verbose`, `-h/--help`.
 
 Outputs (in `--outdir`, default current directory):
 - `pe-ppa-package-details_YYYYMMDD_HH:MM:SS.csv` — single detailed row-per-package table (PPA, package name, type, PPA version, Ubuntu release version, comparison status).
@@ -181,6 +196,10 @@ Exit status:
 - **Shared packages across PPAs:** some PPAs publish overlapping package sets,
   so the additive TOTAL exceeds the distinct count — use `--global-unique` / the
   JSON `*_distinct_across_ppas` fields for the deduplicated figure.
+- **Transient API hiccups (scan phase):** archive lookups and source fetches
+  are retried automatically (3 attempts, exponential backoff via
+  `with_retries()`) before a PPA is reported as failed; `--verbose` surfaces
+  the retry warnings.
 - **Reference snapshot (captured run):** nvidia-desktop-edge=4(+5k),
   vulkan-packages-nv-desktop=18, public-ppa=7, qcom-ppa=87(+5k), xilinx/default=18(+1k),
   xilinx/gstreamer=15, xilinx/sdk=9(+1k) →
