@@ -23,7 +23,7 @@ It prints a summary table and writes report files:
 - `--json` for machine-readable output; meaningful exit codes for CI.
 - Every run prints the script name and tool version as the very first console
   line (to stderr, so `--json` output on stdout stays clean), e.g.
-  `pe_ppa_package_stats.py v0.3`.
+  `pe_ppa_package_stats.py v0.4.1`.
 - PPA-vs-archive version comparisons ignore PPA rebuild-suffix markers (e.g.
   `~ppa3`, `~rtxspark2`, `-ppa3`), so a package rebuilt for the PPA with no
   real content change compares as "PPA same", not "PPA newer".
