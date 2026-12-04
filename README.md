@@ -21,6 +21,12 @@ It prints a summary table and writes report files:
 - `--global-unique` and JSON output report the **distinct** package count across
   all PPAs (the table TOTAL is additive and double-counts shared packages).
 - `--json` for machine-readable output; meaningful exit codes for CI.
+- Every run prints the script name and tool version as the very first console
+  line (to stderr, so `--json` output on stdout stays clean), e.g.
+  `pe_ppa_package_stats.py v0.2`.
+- PPA-vs-archive version comparisons ignore PPA rebuild-suffix markers (e.g.
+  `~ppa3`, `~rtxspark2`, `-ppa3`), so a package rebuilt for the PPA with no
+  real content change compares as "PPA same", not "PPA newer".
 
 ## How it works
 
@@ -135,6 +141,35 @@ development series when that series is covered. If a requested report series is
 report falls back to the scanned-series columns as an approximation and prints a
 clear **series-mismatch NOTE**; the quarterly table's `Source` column marks each
 quarter as `archive` (exact) or `csv-approx` (approximated) accordingly.
+
+## PPA rebuild-suffix normalization
+
+PPAs often rebuild a package unchanged from the archive (or from upstream) and
+tag the rebuild with a suffix, e.g. `1.2.3-1~ppa3`, `1.2.3-1~rtxspark2`, or
+`1.2.3-1-ppa3` — the generic `~ppaN`/`-ppaN` marker, or an archive-specific
+`~<name>N` one. `compare_versions()` strips any such trailing marker (including
+chained ones, e.g. `~rtxspark2~jammy1`) via `PPA_SUFFIX_RE` before comparing a
+PPA version against the Ubuntu archive version, so an unchanged rebuild reports
+as `PPA same` rather than `PPA newer`. Only the *comparison* is affected; the
+raw version string is still what's displayed/stored everywhere (CSV, text
+report, JSON).
+
+Ubuntu/Debian version strings are varied and some real markers superficially
+resemble a PPA suffix (see the
+[official version-string format reference](https://ubuntu.com/project/docs/how-ubuntu-is-made/concepts/version-strings/)),
+so `PPA_SUFFIX_RE` is deliberately narrow — it only strips a marker that:
+
+- follows a literal `~` (never a bare `ubuntuN`/`buildN`/`maysyncN`/`willsyncN`
+  suffix, which are glued on with no separator),
+- contains no `.` (so dotted per-release/SRU markers like `~22.04.1` or
+  `~ubuntu0.22.04.1` are never touched), and
+- isn't a known pre-release/git-snapshot tag (`~pre1`, `~rc1`,
+  `~git20260716.cab005e`, etc.).
+
+`StripPpaSuffixTests.test_leaves_official_ubuntu_examples_alone` runs every
+version string from that reference page through `strip_ppa_suffix()` and
+asserts none of them are altered, including the "backport from devel" example
+`3.1-1ubuntu2~22.04.1`.
 
 ## Requirements
 

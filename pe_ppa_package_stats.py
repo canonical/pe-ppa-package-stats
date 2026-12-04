@@ -68,6 +68,45 @@ PPA_CONFIG_NAME = "ppas.conf"
 KERNEL_RE = re.compile(r'^(linux($|-)|flash-kernel($|-))')
 BORDERLINE_RE = re.compile(r'(-modules$|^nvidia-graphics-drivers)')
 
+# Debian/Ubuntu "real" pre-release markers that happen to look like a PPA
+# rebuild suffix (identifier directly followed by digits) but are not one:
+# e.g. "2.0~rc1", "2.0~beta2". These are excluded so PPA_SUFFIX_RE only
+# matches genuine PPA-build markers such as "~ppa3" or "~rtxspark2".
+_NON_PPA_TILDE_MARKERS = r'(?:rc|beta|alpha|pre|dev|git|bzr|svn|exp|dfsg|daily|nightly)'
+
+# Matches a trailing chain of PPA rebuild-suffix markers that Launchpad/dput
+# tooling appends to mark a package as a PPA-specific rebuild rather than part
+# of its "real" upstream/Debian version, e.g.:
+#   1.2.3-1~ppa3            (generic "~ppaN" marker)
+#   1.2.3-1~rtxspark2        (archive-specific "~<name>N" marker)
+#   1.2.3-1-ppa3             (hyphen variant of the generic marker)
+#   1.2.3-1~rtxspark2~jammy1 (chained: rebuild marker + series marker)
+# These are stripped before comparing a PPA package's version against the
+# Ubuntu archive's, so a same-content rebuild doesn't look "newer".
+#
+# This is deliberately narrower than "any ~word+digits": it must follow a
+# literal '~' (never bare "ubuntuN"/"buildN"/"maysyncN"/"willsyncN", which are
+# glued directly with no separator), it allows no '.' (so dotted per-release/
+# SRU markers like "~22.04.1" or "~ubuntu0.22.04.1" are never touched), and it
+# excludes known pre-release/git-snapshot markers via _NON_PPA_TILDE_MARKERS
+# (e.g. "~pre1", "~rc1", "~git20260716.cab005e"). Verified against every
+# version string in Ubuntu's official version-string-format reference:
+# https://ubuntu.com/project/docs/how-ubuntu-is-made/concepts/version-strings/
+# (see StripPpaSuffixTests.test_leaves_official_ubuntu_examples_alone).
+PPA_SUFFIX_RE = re.compile(
+    r'(?:~(?!' + _NON_PPA_TILDE_MARKERS + r'(?:\d*$|\d*[.~+-]))[A-Za-z][A-Za-z0-9]*\d+'
+    r'|-ppa\d+)+$',
+    re.IGNORECASE)
+
+
+def strip_ppa_suffix(version):
+    """Strip a trailing PPA rebuild-suffix marker from *version* (see PPA_SUFFIX_RE).
+
+    Used only for version *comparison*; the raw version string is still what
+    gets displayed/stored everywhere else.
+    """
+    return PPA_SUFFIX_RE.sub('', version)
+
 APP_NAME = "pe-ppa-package-stats"
 TOOL_VERSION = "0.2"
 CSV_DETAILS_NAME = "pe-ppa-package-details_{timestamp}.csv"
@@ -497,9 +536,15 @@ def compare_versions(ver_ppa, ver_ubuntu):
       returns  0 if PPA version is same as Ubuntu version ("PPA same")
       returns  1 if PPA version is newer than Ubuntu version ("PPA newer")
       returns None if package is not in Ubuntu archive ("PPA only")
+
+    Trailing PPA rebuild-suffix markers (see PPA_SUFFIX_RE, e.g. "~ppa3" or
+    "~rtxspark2") are ignored for this comparison: a package rebuilt for the
+    PPA with no other change should compare as "PPA same", not "PPA newer".
     """
     if not ver_ubuntu or ver_ubuntu in ("none", "N/A"):
         return None
+    ver_ppa = strip_ppa_suffix(ver_ppa)
+    ver_ubuntu = strip_ppa_suffix(ver_ubuntu)
     if ver_ppa == ver_ubuntu:
         return 0
 
@@ -2265,6 +2310,7 @@ def load_local_scan_results(outdir="."):
 
 def main(argv):
     """Run the scan and/or report phases based on command line flags."""
+    sys.stderr.write(f"{os.path.basename(__file__)} v{TOOL_VERSION}\n")
     args = parse_args(argv)
     configure_logging(quiet=args.quiet, verbose=args.verbose)
 

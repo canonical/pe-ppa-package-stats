@@ -99,6 +99,61 @@ class NormalizePpaTests(unittest.TestCase):
             pps.normalize_ppa("not-a-valid-ppa-spec")
 
 
+class StripPpaSuffixTests(unittest.TestCase):
+    def test_strips_generic_tilde_marker(self):
+        self.assertEqual(pps.strip_ppa_suffix("1.2.3-1~rtxspark2"), "1.2.3-1")
+        self.assertEqual(pps.strip_ppa_suffix("1.2.3-1~ppa3"), "1.2.3-1")
+
+    def test_strips_hyphen_ppa_marker(self):
+        self.assertEqual(pps.strip_ppa_suffix("1.2.3-1-ppa3"), "1.2.3-1")
+
+    def test_strips_chained_markers(self):
+        self.assertEqual(pps.strip_ppa_suffix("1.0-1~rtxspark2~jammy1"), "1.0-1")
+
+    def test_is_case_insensitive(self):
+        self.assertEqual(pps.strip_ppa_suffix("1.0-1~RTXSPARK5"), "1.0-1")
+        self.assertEqual(pps.strip_ppa_suffix("1.0-1-PPA7"), "1.0-1")
+
+    def test_leaves_real_version_content_alone(self):
+        self.assertEqual(pps.strip_ppa_suffix("1.2.3-1ubuntu5"), "1.2.3-1ubuntu5")
+        self.assertEqual(pps.strip_ppa_suffix("2.0~rc1-1"), "2.0~rc1-1")
+        self.assertEqual(pps.strip_ppa_suffix("2.0~beta2"), "2.0~beta2")
+        self.assertEqual(pps.strip_ppa_suffix("1.0-1"), "1.0-1")
+
+    def test_leaves_unknown_alone(self):
+        self.assertEqual(pps.strip_ppa_suffix("unknown"), "unknown")
+
+    def test_leaves_official_ubuntu_examples_alone(self):
+        # Every version string appearing in Ubuntu's official version-string
+        # format reference (examples + "Table of examples"):
+        # https://ubuntu.com/project/docs/how-ubuntu-is-made/concepts/version-strings/
+        # None of these are PPA rebuilds, so none must be touched.
+        official_examples = [
+            "9.7-3ubuntu2", "2.0-2ubuntu1", "2.0-2ubuntu2", "2.0-3build2",
+            "2.0-2build1", "2.0-2build2", "2.0build1", "2.0ubuntu.build1",
+            "2.1ubuntu", "2.0-3", "2.0-1maysync1", "2.0-1ubuntu1willsync1",
+            "2.0-1willsync1", "3.1-2ubuntu1", "1:8.0.4+dfsg-1ubuntu1",
+            "1:7.0+dfsg-7ubuntu14", "3.1-0ubuntu1", "3.1~pre1-0ubuntu1",
+            "3.1~git20260716.cab005e-0ubuntu1", "3.1+git20260716.d00dad5-0ubuntu1",
+            "2.0-2ubuntu0.1", "2.0-2ubuntu0.2", "2.0-2ubuntu2.1",
+            "2.0-2ubuntu0.25.04.1", "2.0-2ubuntu0.24.04.1", "3.1-0ubuntu0.22.04.1",
+            "3.1-1ubuntu2~22.04.1", "3.1-2~ubuntu0.22.04.1", "3.1~ubuntu0.22.04.1",
+            "2.0ubuntu1", "2.0ubuntu0.1", "2ubuntu1", "2ubuntu2", "2.0ubuntu",
+            "2.66+ubuntu24.04", "2.66+ubuntu24.04.1", "2.67+ubuntu24.04",
+            "2.67+ubuntu25.04", "2.66+ubuntu25.04", "2.66+ubuntu25.04.1",
+            "2.66+ubuntu25.04.2", "3.1+really2.0-2ubuntu2",
+            "7.91+dfsg1+really7.80+dfsg1-1ubuntu1",
+            "7.91+dfsg1+really7.80+dfsg1-1ubuntu0.1",
+            "7.91+dfsg1+really7.80+dfsg1-1", "6.6-1", "6.7-1", "6.7-1build1",
+            "6.7-1ubuntu1", "6.7-2", "6.7-2ubuntu1", "6.7-2ubuntu2",
+            "6.7-2ubuntu3", "6.7-2ubuntu2.1", "2.1-0ubuntu1", "2.1-0ubuntu2",
+            "2.1-0willsync1", "2.2-1", "2.0-1ubuntu1", "3.0-1", "3.0-1ubuntu1",
+            "3.0+really2.0-1ubuntu1", "3.1-1",
+        ]
+        for version in official_examples:
+            self.assertEqual(pps.strip_ppa_suffix(version), version, version)
+
+
 class LoadPpaListTests(unittest.TestCase):
     def test_parses_comments_and_blank_lines(self):
         import os
@@ -334,6 +389,20 @@ class CheckUbuntuAvailabilityTests(unittest.TestCase):
         self.assertEqual(pps.version_rel_str("2.0", "2.0"), "PPA same")
         self.assertEqual(pps.version_rel_str("2.0", "1.0"), "PPA newer")
         self.assertEqual(pps.version_rel_str("1.0", "none"), "PPA only")
+
+    def test_version_comparison_ignores_ppa_suffix(self):
+        # A PPA rebuild with no real content change compares as "PPA same",
+        # not "PPA newer", regardless of the suffix style.
+        self.assertEqual(pps.version_rel_str("1.2.3-1~rtxspark2", "1.2.3-1"), "PPA same")
+        self.assertEqual(pps.version_rel_str("1.2.3-1~ppa3", "1.2.3-1"), "PPA same")
+        self.assertEqual(pps.version_rel_str("1.2.3-1-ppa3", "1.2.3-1"), "PPA same")
+        self.assertEqual(pps.version_rel_str("1.2.3-1~rtxspark2~jammy1", "1.2.3-1"), "PPA same")
+        # Genuinely different content is still detected once the suffix is ignored.
+        self.assertEqual(pps.version_rel_str("1.0-1~rtxspark1", "1.0-2"), "PPA older")
+        self.assertEqual(pps.version_rel_str("1.0-3~rtxspark1", "1.0-2"), "PPA newer")
+        # "ubuntuN"/"~rc1" etc. are real version content, not a PPA marker.
+        self.assertEqual(pps.version_rel_str("1.0-1ubuntu5", "1.0-1"), "PPA newer")
+        self.assertEqual(pps.version_rel_str("2.0~rc1-1", "2.0~rc1-1"), "PPA same")
 
     def test_with_ubuntu_info_in_reports(self):
         lp = make_lp({"me/ppa": FakeArchive(names=["a", "b", "linux-z"])})
@@ -725,6 +794,18 @@ class ArchiveSidecarTests(unittest.TestCase):
                                                    write_files=False, as_json=True)
                 doc = json.loads(buf.getvalue())
             self.assertTrue(all(q["series_source"] == "archive" for q in doc["quarters"]))
+
+
+class MainBannerTests(unittest.TestCase):
+    def test_prints_scriptname_and_version_first(self):
+        import os
+        from contextlib import redirect_stdout
+        err = io.StringIO()
+        with redirect_stderr(err), redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                pps.main(["--help"])
+        expected = f"{os.path.basename(pps.__file__)} v{pps.TOOL_VERSION}\n"
+        self.assertTrue(err.getvalue().startswith(expected))
 
 
 if __name__ == "__main__":

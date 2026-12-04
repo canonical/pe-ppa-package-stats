@@ -73,6 +73,20 @@ Notes on URLs:
    published in two PPAs is counted once per PPA. The distinct count across all
    PPAs (each name once) is reported in the NOTES section and via `--global-unique`
    / the JSON `*_distinct_across_ppas` fields.
+6. **PPA rebuild-suffix markers ignored for version comparison:** `compare_versions()`
+   strips a trailing PPA rebuild marker (`PPA_SUFFIX_RE`) before comparing a PPA
+   version against the Ubuntu archive version — e.g. `1.2.3-1~ppa3`,
+   `1.2.3-1~rtxspark2`, `1.2.3-1-ppa3`, and chained markers like
+   `1.2.3-1~rtxspark2~jammy1` all compare as `1.2.3-1`. Only the comparison is
+   affected — the raw version string is still what's shown/stored in the CSV,
+   text report, and JSON. The pattern is deliberately narrow (requires a
+   literal `~`, no `.`, and excludes known pre-release/git-snapshot tags) so it
+   never touches real version content per Ubuntu's
+   [version-string format](https://ubuntu.com/project/docs/how-ubuntu-is-made/concepts/version-strings/)
+   — e.g. `ubuntuN`/`buildN` suffixes, dotted SRU markers like `~22.04.1` or
+   `~ubuntu0.22.04.1`, and pre-release tags like `~rc1`/`~pre1`/`~git<date>.<hash>`
+   are all left alone (verified against every example on that page; see
+   `StripPpaSuffixTests.test_leaves_official_ubuntu_examples_alone`).
 
 ---
 
@@ -127,6 +141,7 @@ Key pieces (see the source for detail):
 - `analyze()` / `_analyze_one()` — per-PPA fetch, archived/private handling,
   kernel split, borderline flagging.
 - `check_ubuntu_availability()` — checks non-kernel package availability against the Ubuntu archive (prefers Launchpad API, falls back to `rmadison` CLI, then web madison API).
+- `compare_versions()` / `strip_ppa_suffix()` — PPA-vs-archive version comparison, ignoring PPA rebuild-suffix markers (§2.6).
 - `run_report_phase()` — calculates and prints summary statistics, archive coverage %, per-PPA metrics (each with its share of that PPA's non-kernel total), and package overlap.
 - `build_table()` / `write_csv()` / `write_details_csv()` / `build_txt()` / `build_json()` — rendering.
 - `global_unique_counts()` — distinct-across-all-PPAs counts.
