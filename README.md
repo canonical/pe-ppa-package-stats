@@ -27,6 +27,8 @@ It prints a summary table and writes report files:
 - PPA-vs-archive version comparisons ignore PPA rebuild-suffix markers (e.g.
   `~ppa3`, `~rtxspark2`, `-ppa3`), so a package rebuilt for the PPA with no
   real content change compares as "PPA same", not "PPA newer".
+- Package comparisons also fall back to the latest Ubuntu **LTS** release when
+  a package isn't in the devel series (on by default; see below).
 
 ## How it works
 
@@ -142,6 +144,54 @@ report falls back to the scanned-series columns as an approximation and prints a
 clear **series-mismatch NOTE**; the quarterly table's `Source` column marks each
 quarter as `archive` (exact) or `csv-approx` (approximated) accordingly.
 
+## Latest-LTS fallback
+
+A package not published in the devel/target series is also checked against the
+**latest Ubuntu LTS release** (e.g. `resolute`) before being reported as
+`PPA only` — on by default. The LTS release is auto-detected per report date
+(the LTS that was actually current as of that date, so a 2023 historical report
+correctly falls back to `jammy`, not today's `resolute`), or set explicitly with
+`--lts-series SERIES`; disable the fallback entirely with `--no-lts-fallback`.
+
+This uses data that's already being fetched for free: the primary Launchpad
+REST API tier queries every series a package is published in in a single call,
+so no extra API cost is incurred for the common case. Only the `rmadison`/web
+madison fallback tiers (used when the primary tier degrades) need one extra,
+bounded query round for the LTS series.
+
+Full transparency into which series actually matched:
+
+- The **CSV** gets an extra `Matched Ubuntu Series` column.
+- The **text report**'s per-package lines show e.g.
+  `(PPA: 1.0-1 | resolute [LTS fallback]: 0.9-1 [PPA newer])` instead of the
+  usual `(PPA: 1.0-1 | tenacious: ...)`, and the `UBUNTU ARCHIVE AVAILABILITY`
+  section adds an `... of which matched only via the <LTS> LTS fallback` line.
+- **JSON** output gets a top-level `lts_series` field and a per-package
+  `matched_series` field (in `ubuntu_availability`); the quarterly JSON gets
+  `lts_series`/`lts_matched` per quarter.
+
+**Series detection and offline behavior.** The current development series and
+the latest LTS are always looked up live from Launchpad (once per run, then
+reused). If Launchpad is not reachable, the built-in `UBUNTU_SERIES_TIMELINE`
+is used as a last resort and a warning says exactly what was assumed, e.g.:
+
+```text
+WARNING: Launchpad not reachable; assuming the latest LTS is 'resolute' (from the built-in series list, which may be outdated; use --lts-series to override).
+WARNING: Launchpad not reachable; assuming the current Ubuntu development series is 'tenacious' (from the built-in series list, which may be outdated; use --ubuntu-series to override).
+```
+
+Each warning is shown once per run. Historical dates never warn, since past
+releases don't change. Passing `--ubuntu-series` / `--lts-series` (or
+`--no-lts-fallback`) skips the lookup entirely. When a new Ubuntu series is
+opened or released, update `UBUNTU_SERIES_TIMELINE` so the offline assumption
+stays close to reality (a unit test checks the table stays consistent).
+
+Historical/quarterly reports built from a detailed CSV need the
+`pe-ppa-package-archive_*.json` multi-series side-car (written automatically
+whenever the primary API tier succeeds) to apply the LTS fallback
+retroactively; without it, a clear NOTE explains that only the originally
+scanned series could be used.
+
 ## PPA rebuild-suffix normalization
 
 PPAs often rebuild a package unchanged from the archive (or from upstream) and
@@ -235,6 +285,8 @@ add PPAs on top of whichever list is in effect with `--extra-ppas`.
 | `--include-archived` | Also include PPAs whose display name says `(archived)`. |
 | `--ubuntu-series SERIES` | Ubuntu release series to check package availability against (default: automatically determined for the report date, e.g. `stonking`, `resolute`, `plucky`, `noble`). |
 | `--no-ubuntu-check` | Skip checking package availability in the Ubuntu archive. |
+| `--lts-series SERIES` | Ubuntu LTS release to fall back to when a package isn't in `--ubuntu-series` (default: automatically determined for the report date). |
+| `--no-lts-fallback` | Only check `--ubuntu-series`; don't fall back to the latest LTS. |
 | `--global-unique` | Also print the count of packages unique across ALL PPAs. |
 | `--json` | Emit machine-readable JSON to stdout instead of tables (works for the scan phase and for report/historical/quarterly reports). |
 | `--credentials-file PATH` | Where to cache/load the OAuth token. |

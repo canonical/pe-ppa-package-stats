@@ -87,6 +87,20 @@ Notes on URLs:
    `~ubuntu0.22.04.1`, and pre-release tags like `~rc1`/`~pre1`/`~git<date>.<hash>`
    are all left alone (verified against every example on that page; see
    `StripPpaSuffixTests.test_leaves_official_ubuntu_examples_alone`).
+7. **Latest-LTS fallback (on by default):** a package not published in the
+   devel/target series is also checked against the latest Ubuntu LTS release
+   (e.g. `resolute`) before being reported `PPA only`. Auto-detected per report
+   date via `get_latest_lts_series()`; override with `--lts-series SERIES` or
+   disable with `--no-lts-fallback`. Which series actually matched is recorded
+   everywhere: the CSV's `Matched Ubuntu Series` column, the text report's
+   per-package `[LTS fallback]` annotation and the `... of which matched only
+   via the <LTS> LTS fallback` summary line, and JSON's `matched_series`/
+   `lts_series`/`lts_matched` fields. The devel series and latest LTS are always
+   looked up live from Launchpad (once per run); only if Launchpad is unreachable
+   is the built-in `UBUNTU_SERIES_TIMELINE` used, with a one-time warning naming
+   the assumed series (historical dates don't warn). Explicit `--ubuntu-series` /
+   `--lts-series` skip the lookup. Keep that table current when a series opens or
+   releases.
 
 ---
 
@@ -140,8 +154,9 @@ Key pieces (see the source for detail):
   PPA is reported as failed.
 - `analyze()` / `_analyze_one()` — per-PPA fetch, archived/private handling,
   kernel split, borderline flagging.
-- `check_ubuntu_availability()` — checks non-kernel package availability against the Ubuntu archive (prefers Launchpad API, falls back to `rmadison` CLI, then web madison API).
+- `check_ubuntu_availability()` — checks non-kernel package availability against the Ubuntu archive (prefers Launchpad API, falls back to `rmadison` CLI, then web madison API); also tries the latest-LTS fallback series.
 - `compare_versions()` / `strip_ppa_suffix()` — PPA-vs-archive version comparison, ignoring PPA rebuild-suffix markers (§2.6).
+- `get_latest_lts_series()` / `is_lts()` / `archive_ver_date_with_fallback()` — latest-LTS fallback series detection and archive lookup (§2.7).
 - `run_report_phase()` — calculates and prints summary statistics, archive coverage %, per-PPA metrics (each with its share of that PPA's non-kernel total), and package overlap.
 - `build_table()` / `write_csv()` / `write_details_csv()` / `build_txt()` / `build_json()` — rendering.
 - `global_unique_counts()` — distinct-across-all-PPAs counts.
@@ -181,7 +196,8 @@ python3 -m unittest test_pe_ppa_package_stats -v
 Options: `--ppas owner/archive,...`, `--extra-ppas owner/archive,...`,
 `--ppas-file PATH`, `--anonymous`, `--outdir DIR`, `--no-files`,
 `--include-archived`, `--global-unique`, `--json`, `--credentials-file PATH`,
-`--service-root ROOT`, `--quiet`, `--verbose`, `-h/--help`.
+`--service-root ROOT`, `--quiet`, `--verbose`, `--ubuntu-series SERIES`,
+`--no-ubuntu-check`, `--lts-series SERIES`, `--no-lts-fallback`, `-h/--help`.
 
 Outputs (in `--outdir`, default current directory):
 - `pe-ppa-package-details_YYYYMMDD_HH:MM:SS.csv` — single detailed row-per-package table (PPA, package name, type, PPA version, Ubuntu release version, comparison status).

@@ -154,6 +154,256 @@ class StripPpaSuffixTests(unittest.TestCase):
             self.assertEqual(pps.strip_ppa_suffix(version), version, version)
 
 
+class LtsSeriesTests(unittest.TestCase):
+    def test_is_lts(self):
+        for v in ("22.04", "24.04", "26.04"):
+            self.assertTrue(pps.is_lts(v), v)
+        for v in ("23.04", "25.04", "22.10", "26.10", None, "", "22.4"):
+            self.assertFalse(pps.is_lts(v), v)
+
+    def test_get_latest_lts_series_picks_most_recent_released(self):
+        from datetime import datetime
+        from unittest.mock import patch
+        # Pin to the static timeline so this is deterministic regardless of
+        # live network access / real-world data beyond it.
+        with patch.object(pps, "_fetch_series_timeline", return_value=pps.UBUNTU_SERIES_TIMELINE):
+            # As of today (well after resolute's release), resolute is the latest LTS.
+            self.assertEqual(pps.get_latest_lts_series(datetime(2026, 12, 4)), "resolute")
+            # Before resolute released, noble was still the latest LTS.
+            self.assertEqual(pps.get_latest_lts_series(datetime(2024, 6, 1)), "noble")
+
+    def test_get_latest_lts_series_is_newest_released_lts(self):
+        from datetime import datetime
+        from unittest.mock import patch
+        # Older LTS releases (focal, jammy, noble) must never win over the newest
+        # released one (resolute), and an LTS still in development (28.04, release
+        # date unknown -> 9999-12-31) must not be picked before it is released.
+        timeline = [
+            ("focal", "20.04", "2019-10-18", "2020-04-23"),
+            ("jammy", "22.04", "2021-10-15", "2022-04-21"),
+            ("noble", "24.04", "2023-10-23", "2024-04-25"),
+            ("resolute", "26.04", "2025-10-09", "2026-04-23"),
+            ("tenacious", "26.10", "2026-04-24", "2026-10-22"),
+            ("future-lts", "28.04", "2027-10-01", "9999-12-31"),
+        ]
+        with patch.object(pps, "_fetch_series_timeline", return_value=timeline):
+            self.assertEqual(pps.get_latest_lts_series(datetime(2026, 12, 4)), "resolute")
+            self.assertEqual(pps.get_latest_lts_series(), "resolute")
+            # Unsorted input order must not matter either.
+            with patch.object(pps, "_fetch_series_timeline", return_value=list(reversed(timeline))):
+                self.assertEqual(pps.get_latest_lts_series(datetime(2026, 12, 4)), "resolute")
+            # As of a date before jammy's release, focal really was the latest LTS.
+            self.assertEqual(pps.get_latest_lts_series(datetime(2021, 1, 1)), "focal")
+
+    def test_get_latest_lts_series_static_fallback_is_resolute(self):
+        from datetime import datetime
+        from unittest.mock import patch
+        # Offline (static timeline) fallback also yields resolute for today.
+        with patch.object(pps, "_fetch_series_timeline", return_value=pps.UBUNTU_SERIES_TIMELINE):
+            self.assertEqual(pps.get_latest_lts_series(datetime(2026, 12, 4)), "resolute")
+
+    def test_get_latest_lts_series_none_before_any_lts(self):
+        from datetime import datetime
+        from unittest.mock import patch
+        with patch.object(pps, "_fetch_series_timeline", return_value=pps.UBUNTU_SERIES_TIMELINE):
+            self.assertIsNone(pps.get_latest_lts_series(datetime(2021, 1, 1)))
+
+    def test_resolved_lts_series_honors_override_and_disable(self):
+        args = pps.parse_args(["tester"])
+        args.lts_series = None
+        args.no_lts_fallback = False
+        self.assertEqual(pps._resolved_lts_series(args), pps.get_latest_lts_series())
+
+        args.lts_series = "jammy"
+        self.assertEqual(pps._resolved_lts_series(args), "jammy")
+
+        args.no_lts_fallback = True
+        self.assertIsNone(pps._resolved_lts_series(args))
+
+    def test_archive_ver_date_with_fallback(self):
+        archive = {
+            "pkg-a": {"tenacious": {"version": "2.0", "date": "2026-01-01 10:00:00"}},
+            "pkg-b": {"resolute": {"version": "1.0", "date": "2025-06-01 10:00:00"}},
+        }
+        # Found directly in the primary series.
+        self.assertEqual(
+            pps.archive_ver_date_with_fallback(archive, "pkg-a", "tenacious", "resolute"),
+            ("2.0", "2026-01-01 10:00:00", "tenacious"))
+        # Not in the primary series, but found via the LTS fallback.
+        self.assertEqual(
+            pps.archive_ver_date_with_fallback(archive, "pkg-b", "tenacious", "resolute"),
+            ("1.0", "2025-06-01 10:00:00", "resolute"))
+        # Not in either.
+        self.assertEqual(
+            pps.archive_ver_date_with_fallback(archive, "pkg-c", "tenacious", "resolute"),
+            (None, None, None))
+        # No LTS series configured: behaves like archive_ver_date().
+        self.assertEqual(
+            pps.archive_ver_date_with_fallback(archive, "pkg-b", "tenacious", None),
+            (None, None, None))
+
+    def test_lts_cli_flags(self):
+        a = pps.parse_args(["tester"])
+        self.assertIsNone(a.lts_series)
+        self.assertFalse(a.no_lts_fallback)
+        a2 = pps.parse_args(["tester", "--lts-series=jammy", "--no-lts-fallback"])
+        self.assertEqual(a2.lts_series, "jammy")
+        self.assertTrue(a2.no_lts_fallback)
+
+    def test_quarterly_report_lts_fallback(self):
+        import csv
+        import os
+        import tempfile
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_path = os.path.join(tmpdir, "pe-ppa-package-details_20260810_120000.csv")
+            with open(csv_path, "w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                w.writerow(["PPA", "Package", "Type", "Version in PPA", "Date/Time arrived in PPA",
+                           "Version in Ubuntu stonking", "Date/Time arrived in Ubuntu stonking",
+                           "Comparison (PPA vs Archive)"])
+                w.writerow(["ppa1", "pkg-a", "non-kernel", "1.0", "2025-01-01 10:00:00",
+                           "2.0", "2025-02-01 10:00:00", "PPA older"])
+            # Determine the actual devel series this quarter will resolve to, so the
+            # archive side-car covers it (making has_series True) alongside the LTS
+            # series that actually carries pkg-a's only publication.
+            devel_series = pps.get_last_n_quarters(1, lts_override="jammy")[0]["series"]
+            archive = {
+                "pkg-a": {"jammy": {"version": "0.5", "date": "2022-01-01 10:00:00"}},
+                "_sentinel": {devel_series: {"version": "9.9", "date": "2020-01-01 10:00:00"}},
+            }
+            pps.write_archive_map(
+                os.path.join(tmpdir, "pe-ppa-package-archive_20260810_120000.json"),
+                archive, "stonking")
+            with io.StringIO() as buf, redirect_stderr(io.StringIO()):
+                with redirect_stdout(buf):
+                    pps.build_last_quarters_report(
+                        csv_path, n=1, outdir=tmpdir, write_files=False,
+                        lts_override="jammy", as_json=True)
+                doc = json.loads(buf.getvalue())
+            q = doc["quarters"][0]
+            self.assertEqual(q["lts_series"], "jammy")
+            self.assertEqual(q["lts_matched"], 1)
+            self.assertEqual(q["ppa_newer"], 1)
+
+            with io.StringIO() as buf, redirect_stderr(io.StringIO()):
+                with redirect_stdout(buf):
+                    pps.build_last_quarters_report(
+                        csv_path, n=1, outdir=tmpdir, write_files=False, lts_enabled=False)
+                out = buf.getvalue()
+            self.assertNotIn("LTS fallback", out)
+
+
+class SeriesLookupTests(unittest.TestCase):
+    """Live-first series lookup with a warned, offline static fallback."""
+
+    SERIES_JSON = json.dumps({"entries": [
+        {"name": "noble", "version": "24.04", "date_created": "2023-10-23T00:00:00+00:00",
+         "datereleased": "2024-04-25T00:00:00+00:00"},
+        {"name": "resolute", "version": "26.04", "date_created": "2025-10-09T00:00:00+00:00",
+         "datereleased": "2026-04-23T00:00:00+00:00"},
+        {"name": "nextdevel", "version": "27.04", "date_created": "2026-10-15T00:00:00+00:00",
+         "datereleased": None},
+    ]}).encode("utf-8")
+    UBUNTU_JSON = json.dumps(
+        {"current_series_link": "https://api.launchpad.net/1.0/ubuntu/nextdevel"}).encode("utf-8")
+
+    def setUp(self):
+        pps._reset_series_caches()
+        self.addCleanup(pps._reset_series_caches)
+
+    def _online(self, calls):
+        def fake_urlopen(req, timeout=None):  # pylint: disable=unused-argument
+            calls.append(req.full_url)
+            url = req.full_url
+            if url.endswith("/ubuntu/series"):
+                return io.BytesIO(self.SERIES_JSON)
+            return io.BytesIO(self.UBUNTU_JSON)
+        return fake_urlopen
+
+    @staticmethod
+    def _offline(calls):
+        def fake_urlopen(req, timeout=None):  # pylint: disable=unused-argument
+            calls.append(req.full_url)
+            raise OSError("network unreachable")
+        return fake_urlopen
+
+    def test_online_uses_live_data_without_warning(self):
+        from datetime import datetime
+        from unittest.mock import patch
+        calls = []
+        with patch.object(pps.urllib.request, "urlopen", side_effect=self._online(calls)):
+            with self.assertNoLogs(pps.LOG, level="WARNING"):
+                self.assertEqual(pps.get_current_devel_series(), "nextdevel")
+                self.assertEqual(pps.get_latest_lts_series(datetime(2026, 12, 4)), "resolute")
+
+    def test_lookups_are_cached_per_run(self):
+        from datetime import datetime
+        from unittest.mock import patch
+        calls = []
+        with patch.object(pps.urllib.request, "urlopen", side_effect=self._online(calls)):
+            for _ in range(3):
+                pps.get_current_devel_series()
+                pps.get_latest_lts_series(datetime(2026, 12, 4))
+        # one call for the devel series, one for the series list - not one per use.
+        self.assertEqual(len(calls), 2)
+
+    def test_offline_latest_lts_warns_once_naming_the_assumed_series(self):
+        from unittest.mock import patch
+        calls = []
+        with patch.object(pps.urllib.request, "urlopen", side_effect=self._offline(calls)):
+            with self.assertLogs(pps.LOG, level="WARNING") as cm:
+                first = pps.get_latest_lts_series()
+                second = pps.get_latest_lts_series()
+        self.assertEqual(first, "resolute")
+        self.assertEqual(second, "resolute")
+        self.assertEqual(len(cm.records), 1)
+        msg = cm.records[0].getMessage()
+        self.assertIn("Launchpad not reachable", msg)
+        self.assertIn("'resolute'", msg)
+        self.assertIn("--lts-series", msg)
+
+    def test_offline_historical_lts_does_not_warn(self):
+        from datetime import datetime
+        from unittest.mock import patch
+        with patch.object(pps.urllib.request, "urlopen", side_effect=self._offline([])):
+            with self.assertNoLogs(pps.LOG, level="WARNING"):
+                self.assertEqual(pps.get_latest_lts_series(datetime(2024, 6, 1)), "noble")
+
+    def test_offline_devel_series_is_not_the_stale_hardcoded_name(self):
+        from unittest.mock import patch
+        with patch.object(pps.urllib.request, "urlopen", side_effect=self._offline([])):
+            with self.assertLogs(pps.LOG, level="WARNING") as cm:
+                devel = pps.get_current_devel_series()
+                pps.get_current_devel_series()
+        self.assertEqual(devel, pps._static_devel_series())
+        self.assertEqual(devel, "tenacious")
+        self.assertEqual(len(cm.records), 1)
+        self.assertIn("--ubuntu-series", cm.records[0].getMessage())
+
+    def test_static_table_is_consistent(self):
+        # Exactly one open-ended (current) series, and no gaps/overlaps in the table.
+        open_ended = [s for s in pps.UBUNTU_SERIES_TIMELINE if s[3] == "9999-12-31"]
+        self.assertEqual(len(open_ended), 1)
+        ordered = sorted(pps.UBUNTU_SERIES_TIMELINE, key=lambda s: s[2])
+        for prev, nxt in zip(ordered, ordered[1:]):
+            self.assertLessEqual(prev[3], nxt[2], f"{prev[0]} overlaps {nxt[0]}")
+
+    def test_explicit_overrides_never_touch_the_network(self):
+        from unittest.mock import patch
+        args = pps.parse_args(["tester", "--lts-series=noble", "--ubuntu-series=stonking"])
+        with patch.object(pps.urllib.request, "urlopen",
+                          side_effect=AssertionError("network must not be used")):
+            self.assertEqual(pps._resolved_lts_series(args), "noble")
+
+    def test_no_lts_fallback_never_touches_the_network(self):
+        from unittest.mock import patch
+        args = pps.parse_args(["tester", "--no-lts-fallback"])
+        with patch.object(pps.urllib.request, "urlopen",
+                          side_effect=AssertionError("network must not be used")):
+            self.assertIsNone(pps._resolved_lts_series(args))
+
+
 class LoadPpaListTests(unittest.TestCase):
     def test_parses_comments_and_blank_lines(self):
         import os
@@ -331,6 +581,21 @@ class BuildTxtTests(unittest.TestCase):
         self.assertIn("linux-z", txt)
         self.assertTrue(txt.endswith("\n"))
 
+    def test_lts_fallback_annotation(self):
+        lp = make_lp({"me/ppa": FakeArchive(names=["a", "b"])})
+        results, skipped = analyze_quiet(lp, ["me/ppa"])
+        args = pps.parse_args(["tester", "--lts-series=resolute"])
+        ubuntu_info = {
+            "a": {"available": True, "version": "1.0-1", "matched_series": "tenacious"},
+            "b": {"available": True, "version": "0.5-1", "matched_series": "resolute"},
+        }
+        table, _, _ = pps.build_table(results)
+        txt = pps.build_txt(results, skipped, table, args, ubuntu_info=ubuntu_info)
+        self.assertIn("LTS fallback: resolute", txt)
+        self.assertIn("a  (PPA: 1.0-1 | tenacious: 1.0-1", txt)
+        self.assertIn("b  (PPA: 1.0-1 | resolute [LTS fallback]: 0.5-1", txt)
+        self.assertIn("of which matched only via the resolute LTS fallback", txt)
+
 
 class WriteCsvTests(unittest.TestCase):
     def test_write_details_csv(self):
@@ -347,6 +612,25 @@ class WriteCsvTests(unittest.TestCase):
         self.assertIn("me/ppa,a,non-kernel,1.0-1,none,2.0,2026-01-01 10:00:00,PPA older", content)
         self.assertIn("me/ppa,b,non-kernel,1.0-1,none,none,none,PPA only", content)
         self.assertIn("me/ppa,linux-z,kernel,1.0-1,none,N/A,N/A,N/A", content)
+
+    def test_matched_ubuntu_series_column(self):
+        import tempfile
+        lp = make_lp({"me/ppa": FakeArchive(names=["a", "b"])})
+        results, _ = analyze_quiet(lp, ["me/ppa"])
+        ubuntu_info = {
+            "a": {"available": True, "version": "2.0", "date_published": "2026-01-01 10:00:00",
+                  "matched_series": "tenacious"},
+            "b": {"available": True, "version": "0.5", "date_published": "2025-01-01 10:00:00",
+                  "matched_series": "resolute"},
+        }
+        with tempfile.NamedTemporaryFile(mode="w+", delete=False, suffix=".csv") as tmp:
+            pps.write_details_csv(tmp.name, results, ubuntu_info=ubuntu_info, series="tenacious")
+            tmp.seek(0)
+            with open(tmp.name, "r", encoding="utf-8") as fh:
+                content = fh.read()
+        self.assertIn("Matched Ubuntu Series", content)
+        self.assertIn("me/ppa,a,non-kernel,1.0-1,none,2.0,2026-01-01 10:00:00,PPA older,tenacious", content)
+        self.assertIn("me/ppa,b,non-kernel,1.0-1,none,0.5,2025-01-01 10:00:00,PPA newer,resolute", content)
 
 
 class OutputFilenamesTests(unittest.TestCase):
@@ -384,6 +668,48 @@ class CheckUbuntuAvailabilityTests(unittest.TestCase):
                     self.assertTrue(res["pkg"]["available"])
                     mock_web.assert_called_once()
 
+    def test_lts_fallback_via_launchpadlib(self):
+        # The primary tier already fetches every series per package; a package
+        # missing from the devel series but present in the LTS series should
+        # be reported available, with matched_series recording the LTS hit.
+        from unittest.mock import patch
+        series_map_a = {"stonking": {"version": "1.0", "date": "2026-01-01 00:00:00"}}
+        series_map_b = {"resolute": {"version": "0.9", "date": "2025-06-01 00:00:00"}}
+        primary = (
+            {"a": {"available": True, "version": "1.0", "date_published": "2026-01-01 00:00:00",
+                   "component": "main", "matched_series": "stonking"},
+             "b": {"available": True, "version": "0.9", "date_published": "2025-06-01 00:00:00",
+                   "component": "main", "matched_series": "resolute"}},
+            [],
+            {"a": series_map_a, "b": series_map_b},
+        )
+        with patch.object(pps, "_check_ubuntu_via_launchpadlib", return_value=primary) as mock_lp:
+            with redirect_stderr(io.StringIO()):
+                res = pps.check_ubuntu_availability(["a", "b"], series="stonking", lts_series="resolute")
+            mock_lp.assert_called_once_with(["a", "b"], "stonking", lts_series="resolute", lp=None)
+            self.assertEqual(res["a"]["matched_series"], "stonking")
+            self.assertEqual(res["b"]["matched_series"], "resolute")
+
+    def test_lts_top_up_on_rmadison_fallback(self):
+        # When the primary tier fails entirely, a still-unavailable package is
+        # re-checked against the LTS series via the same fallback tool.
+        from unittest.mock import patch
+
+        def fake_rmadison(packages, series):
+            if series == "stonking":
+                return {p: {"available": False, "version": None, "date_published": None,
+                            "component": None, "matched_series": None} for p in packages}
+            return {p: {"available": True, "version": "0.5", "date_published": None,
+                       "component": "main", "matched_series": series} for p in packages}
+
+        with patch.object(pps, "_check_ubuntu_via_launchpadlib", side_effect=RuntimeError("lplib fail")):
+            with patch.object(pps, "_check_ubuntu_via_rmadison_cli", side_effect=fake_rmadison):
+                with redirect_stderr(io.StringIO()):
+                    res = pps.check_ubuntu_availability(
+                        ["pkg"], series="stonking", lts_series="resolute")
+                self.assertTrue(res["pkg"]["available"])
+                self.assertEqual(res["pkg"]["matched_series"], "resolute")
+
     def test_version_comparison_logic(self):
         self.assertEqual(pps.version_rel_str("1.0", "2.0"), "PPA older")
         self.assertEqual(pps.version_rel_str("2.0", "2.0"), "PPA same")
@@ -407,7 +733,7 @@ class CheckUbuntuAvailabilityTests(unittest.TestCase):
     def test_with_ubuntu_info_in_reports(self):
         lp = make_lp({"me/ppa": FakeArchive(names=["a", "b", "linux-z"])})
         results, skipped = analyze_quiet(lp, ["me/ppa"])
-        args = pps.parse_args(["tester"])
+        args = pps.parse_args(["tester", "--ubuntu-series=stonking", "--no-lts-fallback"])
         ubuntu_info = {
             "a": {"available": True, "version": "1.0-1", "component": "main"},
             "b": {"available": False, "version": None, "component": None},
