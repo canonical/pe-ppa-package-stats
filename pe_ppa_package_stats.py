@@ -108,7 +108,7 @@ def strip_ppa_suffix(version):
     return PPA_SUFFIX_RE.sub('', version)
 
 APP_NAME = "pe-ppa-package-stats"
-TOOL_VERSION = "0.2"
+TOOL_VERSION = "0.3"
 CSV_DETAILS_NAME = "pe-ppa-package-details_{timestamp}.csv"
 META_NAME = "pe-ppa-package-meta_{timestamp}.json"
 ARCHIVE_NAME = "pe-ppa-package-archive_{timestamp}.json"
