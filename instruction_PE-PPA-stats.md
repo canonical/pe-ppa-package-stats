@@ -87,6 +87,12 @@ Notes on URLs:
    `~ubuntu0.22.04.1`, and pre-release tags like `~rc1`/`~pre1`/`~git<date>.<hash>`
    are all left alone (verified against every example on that page; see
    `StripPpaSuffixTests.test_leaves_official_ubuntu_examples_alone`).
+   In addition, a trailing Ubuntu backport marker `~YY.MM[.N]` (e.g. `~26.04.1`)
+   is ignored, but only for the release versions of the series being compared
+   against (devel/target series + LTS fallback series, resolved dynamically via
+   `series_versions()`; per quarter in quarterly reports): `~26.04.N` for
+   resolute, `~24.04.N` for noble, `~28.04.N` for a future LTS. Markers of other
+   releases are kept. See `normalize_version()` and `BackportMarkerTests`.
 7. **Latest-LTS fallback (on by default):** a package not published in the
    devel/target series is also checked against the latest Ubuntu LTS release
    (e.g. `resolute`) before being reported `PPA only`. Auto-detected per report

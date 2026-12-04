@@ -309,8 +309,12 @@ class SeriesLookupTests(unittest.TestCase):
         {"current_series_link": "https://api.launchpad.net/1.0/ubuntu/nextdevel"}).encode("utf-8")
 
     def setUp(self):
+        from unittest.mock import patch
         pps._reset_series_caches()
         self.addCleanup(pps._reset_series_caches)
+        sleeper = patch.object(pps.time, "sleep")      # keep retry backoff instant
+        self.sleep_mock = sleeper.start()
+        self.addCleanup(sleeper.stop)
 
     def _online(self, calls):
         def fake_urlopen(req, timeout=None):  # pylint: disable=unused-argument
@@ -381,6 +385,70 @@ class SeriesLookupTests(unittest.TestCase):
         self.assertEqual(len(cm.records), 1)
         self.assertIn("--ubuntu-series", cm.records[0].getMessage())
 
+    def test_transient_timeout_is_retried_and_does_not_warn(self):
+        # Launchpad is sometimes slow: one timeout must not make us give up on it.
+        from unittest.mock import patch
+        calls = []
+        online = self._online(calls)
+        state = {"failed": False}
+
+        def flaky(req, timeout=None):
+            if not state["failed"]:
+                state["failed"] = True
+                raise TimeoutError("The read operation timed out")
+            return online(req, timeout=timeout)
+
+        with patch.object(pps.urllib.request, "urlopen", side_effect=flaky):
+            with self.assertNoLogs(pps.LOG, level="WARNING"):
+                self.assertEqual(pps.get_current_devel_series(), "nextdevel")
+        self.sleep_mock.assert_called()          # it backed off before retrying
+
+    def test_warning_names_the_reason_launchpad_could_not_be_used(self):
+        from unittest.mock import patch
+        with patch.object(pps.urllib.request, "urlopen",
+                          side_effect=TimeoutError("The read operation timed out")):
+            with self.assertLogs(pps.LOG, level="WARNING") as cm:
+                pps.get_current_devel_series()
+                pps.get_latest_lts_series()
+        text = " ".join(r.getMessage() for r in cm.records)
+        self.assertIn("TimeoutError", text)
+        self.assertIn("timed out", text)
+
+    def test_each_lookup_is_retried_before_giving_up(self):
+        from unittest.mock import patch
+        calls = []
+        with patch.object(pps.urllib.request, "urlopen", side_effect=self._offline(calls)):
+            with self.assertLogs(pps.LOG, level="WARNING"):
+                pps.get_latest_lts_series()
+        self.assertEqual(len(calls), pps.SERIES_LOOKUP_ATTEMPTS)
+
+    def test_summarize_failures_groups_by_reason(self):
+        results = {
+            "a": {"error": "TimeoutError: timed out"},
+            "b": {"error": "TimeoutError: timed out"},
+            "c": {"error": "HTTPError: HTTP Error 503: Service Unavailable"},
+            "d": {},
+        }
+        text = pps._summarize_failures(results, ["a", "b", "c", "d"])
+        self.assertTrue(text.startswith("TimeoutError: timed out x2"))
+        self.assertIn("HTTPError: HTTP Error 503: Service Unavailable x1", text)
+        self.assertIn("unknown error x1", text)
+
+    def test_unrecoverable_rest_failures_are_reported_not_hidden(self):
+        from unittest.mock import patch
+        primary = ({"a": {"available": False, "version": None, "date_published": None,
+                          "component": None, "matched_series": None,
+                          "error": "TimeoutError: timed out"}},
+                   ["a"], {})
+        err = io.StringIO()
+        with patch.object(pps, "_check_ubuntu_via_launchpadlib", return_value=primary):
+            with patch.object(pps, "_requery_failed", return_value={}):
+                with redirect_stderr(err):
+                    res = pps.check_ubuntu_availability(["a"], series="stonking")
+        self.assertFalse(res["a"]["available"])
+        self.assertIn("could not be recovered via fallback", err.getvalue())
+        self.assertIn("TimeoutError: timed out x1", err.getvalue())
+
     def test_static_table_is_consistent(self):
         # Exactly one open-ended (current) series, and no gaps/overlaps in the table.
         open_ended = [s for s in pps.UBUNTU_SERIES_TIMELINE if s[3] == "9999-12-31"]
@@ -402,6 +470,112 @@ class SeriesLookupTests(unittest.TestCase):
         with patch.object(pps.urllib.request, "urlopen",
                           side_effect=AssertionError("network must not be used")):
             self.assertIsNone(pps._resolved_lts_series(args))
+
+
+class BackportMarkerTests(unittest.TestCase):
+    """Dynamic '~YY.MM[.N]' backport-marker stripping for the series compared against."""
+
+    TIMELINE = pps.UBUNTU_SERIES_TIMELINE + [
+        ("futurelts", "28.04", "2027-10-15", "9999-12-31")]
+
+    def _patched_timeline(self):
+        from unittest.mock import patch
+        return patch.object(pps, "_fetch_series_timeline", return_value=self.TIMELINE)
+
+    def test_strips_marker_of_the_series_in_play(self):
+        n = pps.normalize_version
+        self.assertEqual(n("13.4.92-0ubuntu1~26.04.1~rtxspark1", ("26.04",)), "13.4.92-0ubuntu1")
+        self.assertEqual(n("1.0-1~26.04", ("26.04",)), "1.0-1")                  # bare ~26.04
+        self.assertEqual(n("1.0-1~26.04.1.2", ("26.04",)), "1.0-1")              # multi-part N
+        self.assertEqual(n("1.0-1~rtxspark1~26.04.1", ("26.04",)), "1.0-1")      # either order
+        self.assertEqual(n("1.0-1~24.04.3", ("24.04",)), "1.0-1")                # noble
+        self.assertEqual(n("1.0-1~28.04.2", ("28.04",)), "1.0-1")                # future LTS
+        self.assertEqual(n("1.0-1~26.04.1", ("26.04", "27.04")), "1.0-1")        # several series
+
+    def test_keeps_markers_of_other_releases(self):
+        n = pps.normalize_version
+        self.assertEqual(n("1.0-1~24.04.3", ("26.04",)), "1.0-1~24.04.3")
+        self.assertEqual(n("1.0-1~28.04.2", ()), "1.0-1~28.04.2")
+        self.assertEqual(n("1.0~26.040", ("26.04",)), "1.0~26.040")              # not the same release
+        self.assertEqual(n("1.0-1ubuntu0.26.04.1", ("26.04",)), "1.0-1ubuntu0.26.04.1")  # SRU, no '~'
+
+    def test_ubuntu_doc_examples_stay_untouched_unless_that_series_is_compared(self):
+        # "3.1-1ubuntu2~22.04.1" is a valid version; it is only reduced when 22.04 is
+        # actually one of the series being compared against.
+        for version in ("3.1-1ubuntu2~22.04.1", "3.1-2~ubuntu0.22.04.1", "3.1~ubuntu0.22.04.1",
+                        "3.1-0ubuntu0.22.04.1", "2.67+ubuntu24.04", "2.0-2ubuntu0.25.04.1"):
+            self.assertEqual(pps.normalize_version(version, ("26.04", "27.04")), version)
+        self.assertEqual(pps.normalize_version("3.1-1ubuntu2~22.04.1", ("22.04",)), "3.1-1ubuntu2")
+        # the other documented backport form is a different marker and is not touched
+        self.assertEqual(pps.normalize_version("3.1-2~ubuntu0.22.04.1", ("22.04",)), "3.1-2~ubuntu0.22.04.1")
+
+    def test_rel_str_uses_markers_for_the_comparison(self):
+        ppa, archive = "13.4.92-0ubuntu1~26.04.1~rtxspark1", "13.4.92-0ubuntu1"
+        self.assertEqual(pps.version_rel_str(ppa, archive), "PPA older")          # strict dpkg
+        self.assertEqual(pps.version_rel_str(ppa, archive, ("26.04",)), "PPA same")
+        self.assertEqual(pps.version_rel_str(ppa, archive, ("24.04",)), "PPA older")
+        # real differences are still detected once the marker is ignored
+        self.assertEqual(pps.version_rel_str("0.30-2ubuntu0.1~rtxspark1", "0.30-2", ("26.04",)), "PPA newer")
+        self.assertEqual(pps.version_rel_str("1.0-1~26.04.1", "1.0-2", ("26.04",)), "PPA older")
+
+    def test_series_versions_is_resolved_dynamically(self):
+        with self._patched_timeline():
+            self.assertEqual(pps.series_versions("resolute"), ("26.04",))
+            self.assertEqual(pps.series_versions("tenacious", "resolute"), ("26.04", "27.04"))
+            self.assertEqual(pps.series_versions("noble", "futurelts"), ("24.04", "28.04"))
+            self.assertEqual(pps.series_versions("resolute", "no-such-series", None, ""), ("26.04",))
+            self.assertEqual(pps.series_versions(), ())
+
+    def test_scan_csv_and_text_report_use_the_compared_series(self):
+        import tempfile
+        lp = make_lp({"me/ppa": FakeArchive(names=["a"])})
+        results, skipped = analyze_quiet(lp, ["me/ppa"])
+        results[0]["versions"]["a"] = "2.0-1~26.04.1~rtxspark1"
+        ubuntu_info = {"a": {"available": True, "version": "2.0-1", "date_published": "2026-01-01 00:00:00",
+                             "matched_series": "tenacious"}}
+        with self._patched_timeline():
+            markers = pps.series_versions("tenacious", "resolute")
+            with tempfile.NamedTemporaryFile(mode="w+", delete=False, suffix=".csv") as tmp:
+                pps.write_details_csv(tmp.name, results, ubuntu_info=ubuntu_info,
+                                      series="tenacious", markers=markers)
+            with open(tmp.name, "r", encoding="utf-8") as fh:
+                self.assertIn("2.0-1~26.04.1~rtxspark1,none,2.0-1,2026-01-01 00:00:00,PPA same,tenacious", fh.read())
+
+            args = pps.parse_args(["tester", "--ubuntu-series=tenacious", "--lts-series=resolute"])
+            table, _, _ = pps.build_table(results)
+            txt = pps.build_txt(results, skipped, table, args, ubuntu_info=ubuntu_info)
+            self.assertIn("a  (PPA: 2.0-1~26.04.1~rtxspark1 | tenacious: 2.0-1 [PPA same])", txt)
+
+            # With the LTS fallback disabled only tenacious (27.04) is compared, so a
+            # ~26.04.1 backport marker is real version content again.
+            args = pps.parse_args(["tester", "--ubuntu-series=tenacious", "--no-lts-fallback"])
+            txt = pps.build_txt(results, skipped, table, args, ubuntu_info=ubuntu_info)
+            self.assertIn("[PPA older]", txt)
+
+    def test_report_phase_comparison_strips_marker_of_lts_series(self):
+        with self._patched_timeline():
+            udata = pps.UbuntuData(
+                info={"a": {"available": True, "version": "2.0-1", "matched_series": "tenacious"}},
+                lts_series="resolute")
+            rel_fn, _ = pps._memory_rel_fn(udata, "tenacious", None, False)
+            self.assertEqual(rel_fn("a", "2.0-1~26.04.1~rtxspark1"), "PPA same")
+            # without an LTS series in play (--no-lts-fallback) the marker is not stripped
+            udata = udata._replace(lts_series=None)
+            rel_fn, _ = pps._memory_rel_fn(udata, "tenacious", None, False)
+            self.assertEqual(rel_fn("a", "2.0-1~26.04.1~rtxspark1"), "PPA older")
+
+    def test_quarterly_comparison_follows_each_quarters_own_series(self):
+        # A noble-era quarter strips ~24.04.N; a resolute-era one strips ~26.04.N.
+        archive = {"pkg": {"noble": {"version": "1.0-1", "date": "2024-05-01 00:00:00"},
+                           "resolute": {"version": "1.0-1", "date": "2026-05-01 00:00:00"}}}
+        udata = pps.UbuntuData(archive=archive, series_seen=["noble", "resolute"])
+        row = {"Package": "pkg", "Version in PPA": "1.0-1~24.04.2"}
+        from datetime import datetime
+        with self._patched_timeline():
+            rel_noble, _ = pps._quarter_rel_fn(udata, "noble", datetime(2025, 1, 1), lts_series="noble")
+            rel_resolute, _ = pps._quarter_rel_fn(udata, "resolute", datetime(2026, 12, 1), lts_series="resolute")
+            self.assertEqual(rel_noble(row, None), "PPA same")
+            self.assertEqual(rel_resolute(row, None), "PPA older")
 
 
 class LoadPpaListTests(unittest.TestCase):

@@ -176,11 +176,11 @@ reused). If Launchpad is not reachable, the built-in `UBUNTU_SERIES_TIMELINE`
 is used as a last resort and a warning says exactly what was assumed, e.g.:
 
 ```text
-WARNING: Launchpad not reachable; assuming the latest LTS is 'resolute' (from the built-in series list, which may be outdated; use --lts-series to override).
-WARNING: Launchpad not reachable; assuming the current Ubuntu development series is 'tenacious' (from the built-in series list, which may be outdated; use --ubuntu-series to override).
+WARNING: Launchpad not reachable (TimeoutError: The read operation timed out); assuming the latest LTS is 'resolute' (from the built-in series list, which may be outdated; use --lts-series to override).
+WARNING: Launchpad not reachable (TimeoutError: The read operation timed out); assuming the current Ubuntu development series is 'tenacious' (from the built-in series list, which may be outdated; use --ubuntu-series to override).
 ```
 
-Each warning is shown once per run. Historical dates never warn, since past
+Launchpad's API is sometimes slow, so each lookup is retried (3 attempts, 15s timeout) before it counts as a failure, and the warning names the actual reason. Per-package archive queries use a 20s timeout with 3 attempts; if some still fail, the scan prints how many and why (e.g. `TimeoutError x6, HTTPError: HTTP Error 503 x2`), and any package that could not be checked at all is called out explicitly instead of silently counting as "PPA only". Each warning is shown once per run. Historical dates never warn, since past
 releases don't change. Passing `--ubuntu-series` / `--lts-series` (or
 `--no-lts-fallback`) skips the lookup entirely. When a new Ubuntu series is
 opened or released, update `UBUNTU_SERIES_TIMELINE` so the offline assumption
@@ -215,6 +215,23 @@ so `PPA_SUFFIX_RE` is deliberately narrow — it only strips a marker that:
   `~ubuntu0.22.04.1` are never touched), and
 - isn't a known pre-release/git-snapshot tag (`~pre1`, `~rc1`,
   `~git20260716.cab005e`, etc.).
+
+### Backport markers of the compared series (`~26.04.1`)
+
+Packages backported to a release carry the Ubuntu "backport from devel" marker
+`~YY.MM.N` (e.g. `13.4.92-0ubuntu1~26.04.1~rtxspark1`). Because `~` sorts before
+everything, strict dpkg ordering calls that *older* than the archive's plain
+`13.4.92-0ubuntu1`, although it is the same package content. So a trailing
+`~YY.MM` / `~YY.MM.N` is also ignored — but **only for the release versions of
+the series actually being compared against**: the devel/target series and the
+LTS fallback series. It is resolved dynamically from the series list, so it
+follows the comparison: `~26.04.N` for resolute, `~24.04.N` for noble (e.g. an
+older quarter or `--lts-series=noble`), `~28.04.N` once a 28.04 LTS is in play.
+A marker for any other release stays real version content (your `3.1-1ubuntu2~22.04.1`
+is only reduced when 22.04 is compared against), and `--no-lts-fallback` drops
+the LTS series' marker from the set. Quarterly reports apply this per quarter,
+using that quarter's own devel/LTS series. The text report states which markers
+were ignored.
 
 `StripPpaSuffixTests.test_leaves_official_ubuntu_examples_alone` runs every
 version string from that reference page through `strip_ppa_suffix()` and

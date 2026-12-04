@@ -43,6 +43,7 @@ from collections import namedtuple
 import concurrent.futures
 import csv
 from datetime import datetime
+import functools
 import glob
 import json
 import logging
@@ -107,6 +108,42 @@ def strip_ppa_suffix(version):
     """
     return PPA_SUFFIX_RE.sub('', version)
 
+
+@functools.lru_cache(maxsize=None)
+def _backport_marker_re(markers):
+    """Compile a regex for a trailing '~<YY.MM>' / '~<YY.MM>.N' backport marker.
+
+    *markers* is a tuple of release versions such as ("26.04", "27.04"). An
+    empty tuple yields None (nothing to strip).
+    """
+    if not markers:
+        return None
+    alternatives = "|".join(re.escape(m) for m in markers)
+    return re.compile(r'~(?:' + alternatives + r')(?:\.\d+)*$')
+
+
+def normalize_version(version, markers=()):
+    """Return *version* reduced to what matters when comparing against the archive.
+
+    Strips, repeatedly until nothing changes:
+      * a trailing PPA rebuild suffix ("~ppa3", "~rtxspark2", "-ppa3"; PPA_SUFFIX_RE)
+      * a trailing Ubuntu backport marker "~YY.MM" / "~YY.MM.N" (e.g. "~26.04.1"),
+        but ONLY for the release versions listed in *markers* - i.e. the series
+        the comparison is actually made against (see series_versions()). A
+        marker for any other release (say "~22.04.1" when comparing against
+        26.04) is real version content and is left untouched.
+    Used only for comparison; the raw version string is what gets displayed/stored.
+    """
+    backport_re = _backport_marker_re(tuple(markers))
+    previous = None
+    while previous != version:
+        previous = version
+        version = PPA_SUFFIX_RE.sub('', version)
+        if backport_re:
+            version = backport_re.sub('', version)
+    return version
+
+
 APP_NAME = "pe-ppa-package-stats"
 TOOL_VERSION = "0.4.1"
 CSV_DETAILS_NAME = "pe-ppa-package-details_{timestamp}.csv"
@@ -119,6 +156,9 @@ TXT_NAME = "pe-ppa-package-counts_{timestamp}.txt"
 # before a PPA is given up on as failed.
 RETRY_ATTEMPTS = 3
 RETRY_BASE_DELAY = 1.0
+
+# Timeout for each per-package Ubuntu-archive query to the Launchpad REST API.
+REST_QUERY_TIMEOUT = 20
 
 # Cohesive carrier for Ubuntu-availability data passed into the report phase:
 #   info        - per-package availability dict (in-memory scans; None for CSV)
@@ -537,7 +577,7 @@ def global_unique_counts(results):
     return len(nonkernel), len(kernel)
 
 
-def compare_versions(ver_ppa, ver_ubuntu):
+def compare_versions(ver_ppa, ver_ubuntu, markers=()):
     """Compare PPA package version vs Ubuntu archive package version.
 
     Base is always the PPA package:
@@ -549,11 +589,14 @@ def compare_versions(ver_ppa, ver_ubuntu):
     Trailing PPA rebuild-suffix markers (see PPA_SUFFIX_RE, e.g. "~ppa3" or
     "~rtxspark2") are ignored for this comparison: a package rebuilt for the
     PPA with no other change should compare as "PPA same", not "PPA newer".
+    Likewise a trailing "~YY.MM[.N]" backport marker is ignored for the release
+    versions in *markers* (the series being compared against; see
+    normalize_version() / series_versions()).
     """
     if not ver_ubuntu or ver_ubuntu in ("none", "N/A"):
         return None
-    ver_ppa = strip_ppa_suffix(ver_ppa)
-    ver_ubuntu = strip_ppa_suffix(ver_ubuntu)
+    ver_ppa = normalize_version(ver_ppa, markers)
+    ver_ubuntu = normalize_version(ver_ubuntu, markers)
     if ver_ppa == ver_ubuntu:
         return 0
 
@@ -623,9 +666,13 @@ def compare_versions(ver_ppa, ver_ubuntu):
     return 0
 
 
-def version_rel_str(ver_ppa, ver_ubuntu):
-    """Return 'PPA older', 'PPA same', 'PPA newer', or 'PPA only'."""
-    rel = compare_versions(ver_ppa, ver_ubuntu)
+def version_rel_str(ver_ppa, ver_ubuntu, markers=()):
+    """Return 'PPA older', 'PPA same', 'PPA newer', or 'PPA only'.
+
+    *markers*: release versions (e.g. ("26.04", "27.04")) whose "~YY.MM[.N]"
+    backport marker is ignored; see compare_versions().
+    """
+    rel = compare_versions(ver_ppa, ver_ubuntu, markers)
     if rel is None:
         return "PPA only"
     if rel < 0:
@@ -662,9 +709,10 @@ def _check_ubuntu_via_launchpadlib(packages, series, lts_series=None, lp=None): 
             f"?ws.op=getPublishedSources&exact_match=true&status=Published&source_name={urllib.parse.quote(pkg)}"
         )
         req = urllib.request.Request(url, headers={"User-Agent": APP_NAME})
+        last_error = "unknown error"
         for attempt in range(3):
             try:
-                with urllib.request.urlopen(req, timeout=10) as resp:
+                with urllib.request.urlopen(req, timeout=REST_QUERY_TIMEOUT) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                 # Capture every series in one pass (no extra API cost): the REST
                 # response lists a Published record per series.
@@ -697,12 +745,14 @@ def _check_ubuntu_via_launchpadlib(packages, series, lts_series=None, lp=None): 
                     info = {"available": False, "version": None, "date_published": None,
                             "component": None, "matched_series": None}
                 return pkg, info, series_map, True
-            except Exception:  # pylint: disable=broad-exception-caught
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                last_error = _describe_error(exc)
                 if attempt < 2:
-                    time.sleep(1)
-        # All attempts failed for this package.
+                    time.sleep(attempt + 1)
+        # All attempts failed for this package; keep the reason for diagnostics.
         return pkg, {"available": False, "version": None, "date_published": None,
-                     "component": None, "matched_series": None}, {}, False
+                     "component": None, "matched_series": None,
+                     "error": last_error}, {}, False
 
     results = {}
     failures = []
@@ -856,6 +906,15 @@ def _lts_top_up(res, still_checker, lts_series):
             res[pkg] = info
 
 
+def _summarize_failures(results, failed):
+    """Return e.g. 'TimeoutError: timed out x6, HTTPError: HTTP Error 503 x2' for failed packages."""
+    counts = {}
+    for pkg in failed:
+        reason = (results.get(pkg) or {}).get("error") or "unknown error"
+        counts[reason] = counts.get(reason, 0) + 1
+    return ", ".join(f"{reason} x{n}" for reason, n in sorted(counts.items(), key=lambda kv: -kv[1]))
+
+
 def check_ubuntu_availability(packages, series="stonking", lts_series=None, lp=None, meta=None):
     """Check availability of package names in the specified Ubuntu archive series.
 
@@ -905,15 +964,22 @@ def check_ubuntu_availability(packages, series="stonking", lts_series=None, lp=N
             packages, series, lts_series=lts_series, lp=lp)
         source = "launchpad-api"
         if failed:
+            reasons = _summarize_failures(results, failed)
             merged = _requery_failed(failed, series, lts_series=lts_series)
             if merged:
                 sys.stderr.write(
-                    f"NOTE: {len(failed)} package(s) failed the Launchpad REST API; "
-                    "recovered via fallback (no dates for those).\n"
+                    f"NOTE: {len(failed)} package(s) failed the Launchpad REST API "
+                    f"({reasons}); recovered via fallback (no dates for those).\n"
                 )
                 for pkg, info in merged.items():
                     results[pkg] = info
                 source = "launchpad-api+partial-fallback"
+            else:
+                sys.stderr.write(
+                    f"WARNING: {len(failed)} package(s) failed the Launchpad REST API "
+                    f"({reasons}) and could not be recovered via fallback; they are "
+                    "reported as NOT available in the Ubuntu archive.\n"
+                )
         _set_source(source)
         _set_archive(archive_map)
         return results
@@ -978,7 +1044,7 @@ def build_table(results):
     return "\n".join(lines), tot_nk, tot_k
 
 
-def write_details_csv(path, results, ubuntu_info=None, series="stonking"):
+def write_details_csv(path, results, ubuntu_info=None, series="stonking", markers=()):
     """Write row-per-package detailed CSV with package names, types, PPA versions, arrival dates, and Ubuntu archive versions."""
     with open(path, "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
@@ -1006,7 +1072,7 @@ def write_details_csv(path, results, ubuntu_info=None, series="stonking"):
                     u_ver_str = u_ver or "none"
                     u_date_str = u_date or "none"
                     matched = info.get("matched_series") if info.get("available") else None
-                    rel = version_rel_str(p_ver, u_ver)
+                    rel = version_rel_str(p_ver, u_ver, markers)
                     w.writerow([r["label"], p, "non-kernel", p_ver, p_date, u_ver_str, u_date_str,
                                rel, matched or "none"])
                 for p in r["kernel"]:
@@ -1053,14 +1119,14 @@ def _txt_notes(results, skipped):
     return out
 
 
-def _package_ppa_line(n, p_ver, ubuntu_info, series):
+def _package_ppa_line(n, p_ver, ubuntu_info, series, markers=()):
     """Format one non-kernel package's line for the FULL PACKAGE LISTS section."""
     if not ubuntu_info:
         return f"    {n}  (PPA: {p_ver})"
     info = ubuntu_info.get(n, {})
     u_ver = info.get("version") if info.get("available") else None
     matched = info.get("matched_series") if info.get("available") else None
-    rel = version_rel_str(p_ver, u_ver)
+    rel = version_rel_str(p_ver, u_ver, markers)
     u_ver_str = u_ver or "none"
     label = f"{matched} [LTS fallback]" if matched and matched != series else series
     return f"    {n}  (PPA: {p_ver} | {label}: {u_ver_str} [{rel}])"
@@ -1071,6 +1137,7 @@ def _txt_ubuntu_availability_section(results, ubuntu_info, series, lts_series):
     out = ["", "", f"UBUNTU ARCHIVE AVAILABILITY (series: {series})",
            "=" * (32 + len(series)),
            "Note: Base is always PPA package vs Ubuntu archive (PPA older / same / newer than archive)."]
+    markers = series_versions(series, lts_series)
     all_nk = sorted({pkg for r in results for pkg in r["nonkernel"]})
     c_older = c_same = c_newer = c_only = lts_matched = 0
     for p in all_nk:
@@ -1084,7 +1151,7 @@ def _txt_ubuntu_availability_section(results, ubuntu_info, series, lts_series):
             if p in r.get("versions", {}):
                 p_ver = r["versions"][p]
                 break
-        rel = version_rel_str(p_ver, u_ver)
+        rel = version_rel_str(p_ver, u_ver, markers)
         if rel == "PPA older":
             c_older += 1
         elif rel == "PPA same":
@@ -1125,12 +1192,16 @@ def build_txt(results, skipped, table_str, args, ubuntu_info=None):
     a(f"Archived PPAs are {'included' if args.include_archived else 'skipped'}.")
     series = str(getattr(args, "ubuntu_series", None) or get_devel_series_for_date(datetime.now()) or _static_devel_series())
     lts_series = _resolved_lts_series(args)
+    markers = series_versions(series, lts_series)
     if ubuntu_info:
         if lts_series and lts_series != series:
             a(f"Ubuntu archive availability check: enabled (release series: {series}, "
               f"LTS fallback: {lts_series}).")
         else:
             a(f"Ubuntu archive availability check: enabled (release series: {series}).")
+        shown = ", ".join(f"~{m}[.N]" for m in markers) or "none"
+        a("Version comparison ignores PPA rebuild suffixes (~ppaN, ~<name>N, -ppaN) and "
+          f"backport markers of the compared series: {shown}.")
     a("")
     a("")
     a("SUMMARY TABLE")
@@ -1150,7 +1221,7 @@ def build_txt(results, skipped, table_str, args, ubuntu_info=None):
         if r["nonkernel"]:
             for n in r["nonkernel"]:
                 p_ver = r.get("versions", {}).get(n, "unknown")
-                a(_package_ppa_line(n, p_ver, ubuntu_info, series))
+                a(_package_ppa_line(n, p_ver, ubuntu_info, series, markers))
         else:
             a("    none")
         a("  Kernel-related packages:")
@@ -1403,54 +1474,79 @@ def _static_devel_series():
     return max(UBUNTU_SERIES_TIMELINE, key=lambda s: (s[3], s[2]))[0]
 
 
+# Launchpad's API is sometimes slow (a single request can take several seconds,
+# and the series list is ~230 KB), so a lookup is retried with a generous timeout
+# before Launchpad is considered unreachable.
+SERIES_LOOKUP_TIMEOUT = 15
+SERIES_LOOKUP_ATTEMPTS = 3
+
+
+def _describe_error(exc):
+    """Return a short 'ExceptionType: message' description of *exc* for log messages."""
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _http_get_text(url, timeout=SERIES_LOOKUP_TIMEOUT, attempts=SERIES_LOOKUP_ATTEMPTS):
+    """GET *url* and return the body text, retrying (1s, 2s, ... backoff) on any error.
+
+    Raises the last exception if every attempt fails.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": APP_NAME})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read().decode("utf-8")
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            if attempt == attempts:
+                raise
+            LOG.debug("%s: attempt %d/%d failed (%s); retrying", url, attempt, attempts,
+                      _describe_error(exc))
+            time.sleep(attempt)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 def _lookup_live_devel_series():
-    """Return the current development series from Launchpad, or None if unreachable."""
+    """Return (series, error): the current development series from Launchpad, else (None, reason)."""
+    errors = []
     # 1. Try Launchpad REST API
     try:
-        url = "https://api.launchpad.net/1.0/ubuntu"
-        req = urllib.request.Request(url, headers={"User-Agent": APP_NAME})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            link = data.get("current_series_link", "")
-            if link:
-                codename = link.rstrip("/").split("/")[-1]
-                if codename:
-                    return str(codename)
-    except Exception:  # pylint: disable=broad-exception-caught
-        pass
+        data = json.loads(_http_get_text("https://api.launchpad.net/1.0/ubuntu"))
+        codename = data.get("current_series_link", "").rstrip("/").split("/")[-1]
+        if codename:
+            return str(codename), None
+        errors.append("no current_series_link in the API response")
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        errors.append(_describe_error(exc))
 
     # 2. Fallback to launchpad.net/ubuntu web page
     try:
-        url = "https://launchpad.net/ubuntu"
-        req = urllib.request.Request(url, headers={"User-Agent": APP_NAME})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            html = resp.read().decode("utf-8")
-            m = re.search(r"\"current_series_link\":\s*\"[^\"]*/ubuntu/([a-z]+)\"", html)
-            if m:
-                return m.group(1)
-            m = re.search(r"href=\"/ubuntu/([a-z]+)\"[^>]*class=\"sprite distribution\"", html)
-            if m:
-                return m.group(1)
-    except Exception:  # pylint: disable=broad-exception-caught
-        pass
-    return None
+        html = _http_get_text("https://launchpad.net/ubuntu", attempts=1)
+        m = (re.search(r"\"current_series_link\":\s*\"[^\"]*/ubuntu/([a-z]+)\"", html)
+             or re.search(r"href=\"/ubuntu/([a-z]+)\"[^>]*class=\"sprite distribution\"", html))
+        if m:
+            return m.group(1), None
+        errors.append("current series not found on launchpad.net/ubuntu")
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        errors.append(_describe_error(exc))
+    return None, "; ".join(errors)
 
 
 def get_current_devel_series():
     """Return the current active Ubuntu development release codename.
 
-    Always looked up from Launchpad (once per run). If Launchpad is not
-    reachable, the offline table's open-ended series is assumed instead and a
-    warning says so, rather than silently using a possibly outdated name.
+    Always looked up from Launchpad (once per run, with retries). If that still
+    fails, the offline table's open-ended series is assumed instead and a
+    warning says so (including why the lookup failed), rather than silently
+    using a possibly outdated name.
     """
     if "devel" not in _SERIES_CACHE:
-        name = _lookup_live_devel_series()
+        name, error = _lookup_live_devel_series()
         if name is None:
             name = _static_devel_series()
             _warn_once("devel", (
-                "Launchpad not reachable; assuming the current Ubuntu development "
-                f"series is '{name}' (from the built-in series list, which may be "
-                "outdated; use --ubuntu-series to override)."))
+                f"Launchpad not reachable ({error}); assuming the current Ubuntu "
+                f"development series is '{name}' (from the built-in series list, "
+                "which may be outdated; use --ubuntu-series to override)."))
         _SERIES_CACHE["devel"] = name
     return _SERIES_CACHE["devel"]
 
@@ -1465,12 +1561,9 @@ def is_lts(series_version):
 
 
 def _lookup_live_series_timeline():
-    """Return the series list from Launchpad as [(name, version, created, released)], or None."""
+    """Return (series_list, error): [(name, version, created, released)] from Launchpad, else (None, reason)."""
     try:
-        url = "https://api.launchpad.net/1.0/ubuntu/series"
-        req = urllib.request.Request(url, headers={"User-Agent": APP_NAME})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        data = json.loads(_http_get_text("https://api.launchpad.net/1.0/ubuntu/series"))
         fetched = []
         for entry in data.get("entries", []):
             name = entry.get("name")
@@ -1479,21 +1572,36 @@ def _lookup_live_series_timeline():
             released = (entry.get("datereleased") or "9999-12-31")[:10]
             if name:
                 fetched.append((name, ver, created, released))
-        return fetched or None
-    except Exception:  # pylint: disable=broad-exception-caught
-        return None
+        if fetched:
+            return fetched, None
+        return None, "the series list in the API response was empty"
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        return None, _describe_error(exc)
 
 
 def _fetch_series_timeline():
     """Return [(name, version, date_created, date_released), ...] for every
     known Ubuntu series: the live Launchpad series list (looked up once per
-    run), or the offline UBUNTU_SERIES_TIMELINE if Launchpad is unreachable.
+    run, with retries), or the offline UBUNTU_SERIES_TIMELINE if that fails.
     """
     if "timeline" not in _SERIES_CACHE:
-        fetched = _lookup_live_series_timeline()
+        fetched, error = _lookup_live_series_timeline()
         _SERIES_CACHE["timeline_live"] = fetched is not None
+        _SERIES_CACHE["timeline_error"] = error
         _SERIES_CACHE["timeline"] = fetched if fetched is not None else UBUNTU_SERIES_TIMELINE
     return _SERIES_CACHE["timeline"]
+
+
+def series_versions(*series_names):
+    """Return the sorted release versions ("26.04", ...) of the named Ubuntu series.
+
+    Resolved dynamically from the series list (live from Launchpad, with the
+    offline table as last resort), so it follows whatever series are being
+    compared against - e.g. resolute -> "26.04", noble -> "24.04", or a future
+    LTS such as "28.04" once it exists. Unknown/empty names are skipped.
+    """
+    by_name = {name: ver for name, ver, _created, _released in _fetch_series_timeline() if ver}
+    return tuple(sorted({by_name[n] for n in series_names if n and n in by_name}))
 
 
 def get_devel_series_for_date(target_dt=None):
@@ -1532,9 +1640,9 @@ def get_latest_lts_series(target_dt=None):
     if (not _SERIES_CACHE.get("timeline_live", True)
             and when.date() >= datetime.now().date()):
         _warn_once("lts", (
-            f"Launchpad not reachable; assuming the latest LTS is '{latest}' (from "
-            "the built-in series list, which may be outdated; use --lts-series to "
-            "override)."))
+            f"Launchpad not reachable ({_SERIES_CACHE.get('timeline_error')}); assuming "
+            f"the latest LTS is '{latest}' (from the built-in series list, which may "
+            "be outdated; use --lts-series to override)."))
     return latest
 
 
@@ -1842,6 +1950,7 @@ def _memory_rel_fn(udata, series, target_dt, is_historical, lts_hits=None):
     """
     has_series = bool(udata.archive) and series in (udata.series_seen or [])
     lts_series = udata.lts_series
+    markers = series_versions(series, lts_series)
 
     def _record_hit(pkg, matched):
         if lts_hits is not None and matched and matched == lts_series and matched != series:
@@ -1855,13 +1964,13 @@ def _memory_rel_fn(udata, series, target_dt, is_historical, lts_hits=None):
             u_avail = u_ver is not None and (u_dt is not None and u_dt <= target_dt)
             if u_avail:
                 _record_hit(pkg, matched)
-            return version_rel_str(p_ver, u_ver if u_avail else None)
+            return version_rel_str(p_ver, u_ver if u_avail else None, markers)
         u_info = udata.info.get(pkg, {}) if udata.info else {}
         u_dt = parse_csv_date(u_info.get("date_published"))
         u_avail = u_info.get("available") and (not is_historical or (u_dt is not None and u_dt <= target_dt))
         if u_avail:
             _record_hit(pkg, u_info.get("matched_series"))
-        return version_rel_str(p_ver, u_info.get("version") if u_avail else None)
+        return version_rel_str(p_ver, u_info.get("version") if u_avail else None, markers)
 
     return _rel, has_series
 
@@ -2036,6 +2145,7 @@ def _csv_rel_fn(udata, series, target_dt, is_historical, lts_hits=None):
     """
     has_target_series = bool(udata.archive) and series in (udata.series_seen or [])
     lts_series = udata.lts_series
+    markers = series_versions(series, lts_series)
 
     def _rel_for_row(r, u_col):
         p_ver = r.get("Version in PPA", "unknown")
@@ -2051,13 +2161,13 @@ def _csv_rel_fn(udata, series, target_dt, is_historical, lts_hits=None):
             if u_date and u_date <= target_dt:
                 if lts_hits is not None and matched and matched == lts_series and matched != series:
                     lts_hits.append(r["Package"])
-                return version_rel_str(p_ver, u_ver)
+                return version_rel_str(p_ver, u_ver, markers)
             return "PPA only"
         matched = r.get("Matched Ubuntu Series")
         if (lts_hits is not None and matched and matched not in ("none", "N/A")
                 and matched == lts_series and matched != series):
             lts_hits.append(r["Package"])
-        return r.get("Comparison (PPA vs Archive)") or version_rel_str(p_ver, _csv_scanned_ubuntu_version(r))
+        return r.get("Comparison (PPA vs Archive)") or version_rel_str(p_ver, _csv_scanned_ubuntu_version(r), markers)
 
     return _rel_for_row, has_target_series
 
@@ -2252,6 +2362,7 @@ def _quarter_rel_fn(udata, series, end_dt, lts_series=None, lts_hits=None):
     *lts_series* rather than *series* are appended to it.
     """
     has_series = bool(udata.archive) and series in (udata.series_seen or [])
+    markers = series_versions(series, lts_series)
 
     def _rel(r, u_col):
         p_ver = r.get("Version in PPA", "unknown")
@@ -2266,7 +2377,7 @@ def _quarter_rel_fn(udata, series, end_dt, lts_series=None, lts_hits=None):
         if u_date and u_date <= end_dt:
             if lts_hits is not None and matched and matched == lts_series and matched != series:
                 lts_hits.append(r["Package"])
-            return version_rel_str(p_ver, u_ver)
+            return version_rel_str(p_ver, u_ver, markers)
         return "PPA only"
 
     return _rel, has_series
@@ -2538,7 +2649,8 @@ def render_and_write(args, results, skipped, now=None, lp=None, ubuntu_info=None
         meta_path = os.path.join(args.outdir, meta_name)
         archive_path = os.path.join(args.outdir, archive_name)
         txt_path = os.path.join(args.outdir, txt_name)
-        write_details_csv(csv_details_path, results, ubuntu_info=ubuntu_info, series=series)
+        write_details_csv(csv_details_path, results, ubuntu_info=ubuntu_info, series=series,
+                          markers=series_versions(series, lts_series))
         write_scan_meta(meta_path, build_scan_meta(
             results, skipped, ubuntu_info, series, ubuntu_source, args, archive_map=archive_map))
         wrote = [csv_details_path, meta_path]
