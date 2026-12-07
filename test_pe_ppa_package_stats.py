@@ -1206,6 +1206,107 @@ class PhaseFlagsAndReportTests(unittest.TestCase):
             self.assertIn("ubuntu_coverage", doc)
 
 
+class ReportCsvTests(unittest.TestCase):
+    """pe-ppa-package-report_*.csv: overall metrics + per-PPA breakdown."""
+
+    def _write_details(self, tmpdir, name="pe-ppa-package-details_20260810_120000.csv"):
+        import csv
+        import os
+        path = os.path.join(tmpdir, name)
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["PPA", "Package", "Type", "Version in PPA", "Date/Time arrived in PPA",
+                        "Version in Ubuntu tenacious", "Date/Time arrived in Ubuntu tenacious",
+                        "Comparison (PPA vs Archive)", "Matched Ubuntu Series"])
+            w.writerow(["ppa1", "pkg-a", "non-kernel", "2.0", "2025-01-01 10:00:00",
+                        "1.0", "2025-02-01 10:00:00", "PPA newer", "tenacious"])
+            w.writerow(["ppa1", "pkg-b", "non-kernel", "1.0", "2025-01-01 10:00:00",
+                        "none", "none", "PPA only", "none"])
+            w.writerow(["ppa1", "linux-x", "kernel", "1.0", "2025-01-01 10:00:00",
+                        "N/A", "N/A", "N/A", "N/A"])
+        return path
+
+    def _run_report(self, tmpdir, extra=()):
+        from contextlib import redirect_stdout
+        args = pps.parse_args(["--report", "--outdir", tmpdir, *extra])
+        err = io.StringIO()
+        with redirect_stderr(err), redirect_stdout(io.StringIO()):
+            pps.run_report_phase(args)
+        return err.getvalue()
+
+    def test_rows_match_the_text_report(self):
+        stats = {"analyzed_ppas": 2, "tot_nk": 20, "tot_k": 3, "g_nk": 16, "g_k": 2,
+                 "older": 4, "same": 8, "newer": 1, "only": 3,
+                 "lts_series": "resolute", "lts_matched": 2}
+        per_ppa = [{"ppa": "me/p", "non_kernel": 8, "kernel": 1, "ppa_older": 2,
+                    "ppa_same": 4, "ppa_newer": 0, "ppa_only": 2}]
+        header, rows = pps._overall_csv_rows("tenacious", stats, True)
+        self.assertEqual(header, ["Metric", "Count", "Percentage"])
+        by_metric = {r[0]: r for r in rows}
+        self.assertEqual(by_metric["PPA same as archive (tenacious)"], ("PPA same as archive (tenacious)", 8, 50.0))
+        self.assertEqual(by_metric["... of which via resolute LTS fallback"][1:], (2, 12.5))
+        self.assertEqual(by_metric["Analyzed PPAs"][1:], (2, ""))
+        header, rows = pps._per_ppa_csv_rows(per_ppa)
+        self.assertEqual(len(header), 11)
+        self.assertEqual(rows[0][0], "me/p")
+        self.assertEqual(rows[0][3:7], [2, 4, 0, 2])
+        self.assertEqual(rows[0][7:], [25.0, 50.0, 0.0, 25.0])
+
+    def test_without_ubuntu_check_only_the_neutral_counts(self):
+        _header, rows = pps._overall_csv_rows("tenacious", {"tot_nk": 3, "tot_k": 1, "g_nk": 3,
+                                                           "g_k": 1, "analyzed_ppas": 1}, False)
+        self.assertEqual(len(rows), 5)
+        self.assertFalse(any(r[0].startswith("PPA ") for r in rows))
+
+    def test_report_phase_writes_the_csv_honoring_outdir_and_no_files(self):
+        import csv
+        import glob
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self._write_details(tmpdir)
+            self._run_report(tmpdir, extra=["--no-files"])
+            self.assertEqual(glob.glob(os.path.join(tmpdir, "pe-ppa-package-report_*.csv")), [])
+
+            log = self._run_report(tmpdir)
+            self.assertIn("Wrote report CSV", log)
+            files = glob.glob(os.path.join(tmpdir, "pe-ppa-package-report_*.csv"))
+            self.assertEqual(len(files), 1)
+            with open(files[0], encoding="utf-8") as fh:
+                rows = list(csv.reader(fh))
+        self.assertEqual(rows[0], ["Tool", f"{pps.APP_NAME} {pps.TOOL_VERSION}"])
+        self.assertIn(["Mode", "today"], rows)
+        overall = {r[0]: r for r in rows if len(r) == 3 and r[0].startswith("PPA ")}
+        self.assertEqual(overall["PPA newer than archive (tenacious)"][1], "1")
+        self.assertEqual(overall["PPA only (NOT in archive tenacious)"][1], "1")
+        per_hdr = rows.index(["PPA", "Non-Kernel", "Kernel", "PPA older", "PPA same", "PPA newer",
+                              "PPA only", "PPA older %", "PPA same %", "PPA newer %", "PPA only %"])
+        self.assertEqual(rows[per_hdr + 1][:7], ["ppa1", "2", "1", "0", "0", "1", "1"])
+
+    def test_quarterly_csv_has_one_row_per_quarter(self):
+        import csv
+        import os
+        import tempfile
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_path = self._write_details(tmpdir)
+            err = io.StringIO()
+            with redirect_stderr(err), redirect_stdout(io.StringIO()):
+                pps.build_last_quarters_report(csv_path, n=2, outdir=tmpdir, write_files=True)
+            self.assertIn("Wrote quarterly CSV report", err.getvalue())
+            path = os.path.join(tmpdir, pps.QUARTERS_CSV_NAME)
+            with open(path, encoding="utf-8") as fh:
+                rows = list(csv.reader(fh))
+        header = next(r for r in rows if r and r[0] == "Quarter")
+        self.assertIn("Partial", header)
+        quarters = [r for r in rows if r and r[0].startswith("20") and "Q" in r[0]]
+        self.assertEqual(len(quarters), 2)
+        self.assertEqual([q[header.index("Partial")] for q in quarters], ["no", "no"])
+
+    def test_library_use_without_cli_args_writes_nothing(self):
+        self.assertIsNone(pps._maybe_write_report_csv("tenacious", {"per_ppa": []}, True, pps.UbuntuData()))
+
+
 class ArchiveSidecarTests(unittest.TestCase):
     ARCHIVE = {
         "pkg-a": {

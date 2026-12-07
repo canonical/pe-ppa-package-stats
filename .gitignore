@@ -18,9 +18,11 @@ pe-ppa-package-counts_*.txt
 pe-ppa-package-meta_*.json
 pe-ppa-package-archive_*.json
 
-# Report-phase outputs.
+# Report-phase outputs (overall metrics + per-PPA breakdown / quarterly trend).
+pe-ppa-package-report_*.csv
 pe-ppa-package-report_lastquarters.json
 pe-ppa-package-report_lastquarters.txt
+pe-ppa-package-report_lastquarters.csv
 
 # Archived older runs and snapshot tarballs.
 old/

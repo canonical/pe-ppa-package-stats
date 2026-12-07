@@ -150,6 +150,8 @@ CSV_DETAILS_NAME = "pe-ppa-package-details_{timestamp}.csv"
 META_NAME = "pe-ppa-package-meta_{timestamp}.json"
 ARCHIVE_NAME = "pe-ppa-package-archive_{timestamp}.json"
 TXT_NAME = "pe-ppa-package-counts_{timestamp}.txt"
+REPORT_CSV_NAME = "pe-ppa-package-report_{timestamp}.csv"
+QUARTERS_CSV_NAME = "pe-ppa-package-report_lastquarters.csv"
 
 # Network calls (archive lookup, published-sources fetch) are retried this
 # many times with exponential backoff (RETRY_BASE_DELAY, doubling each time)
@@ -167,8 +169,11 @@ REST_QUERY_TIMEOUT = 20
 #   scan_series - the development series active when the scan ran
 #   lts_series  - the latest-LTS series to fall back to when a package isn't in
 #                 the target/devel series (None disables the fallback)
-UbuntuData = namedtuple("UbuntuData", ["info", "archive", "series_seen", "scan_series", "lts_series"])
-UbuntuData.__new__.__defaults__ = (None, None, (), None, None)
+#   report_args - the parsed CLI args of a report run, so the report CSV can honor
+#                 --outdir / --no-files (None when not reporting from the CLI)
+UbuntuData = namedtuple("UbuntuData", ["info", "archive", "series_seen", "scan_series", "lts_series",
+                                      "report_args"])
+UbuntuData.__new__.__defaults__ = (None, None, (), None, None, None)
 
 
 def get_output_filenames(now=None):
@@ -1847,6 +1852,96 @@ def _rep_date_str(is_historical, target_dt):
     return datetime.now().strftime("%Y-%m-%d - %H:%M:%S") + " (status as of today)"
 
 
+def _pct(numerator, denominator):
+    """Return the percentage (0..100, one decimal) or 0.0 when the denominator is 0."""
+    return round(numerator * 100.0 / denominator, 1) if denominator else 0.0
+
+
+def _overall_csv_rows(series, stats, with_ubuntu):
+    """Return (header, rows) for the OVERALL METRICS part of the report CSV.
+
+    One row per metric. The in-memory and the CSV-sourced report paths keep
+    their totals under slightly different keys (tot_nk/g_nk vs
+    total_nk/kernel_names), which is normalised here.
+    """
+    total_nk = stats.get("tot_nk", stats.get("total_nk", 0))
+    dist_nk = stats.get("g_nk", stats.get("total_nk", 0))
+    total_k = stats.get("tot_k", len(stats.get("kernel_names", ())))
+    dist_k = stats.get("g_k", len(stats.get("kernel_names", ())))
+    rows = [
+        ("Analyzed PPAs", stats.get("analyzed_ppas", 0), ""),
+        ("Total Non-Kernel Package Entries (additive)", total_nk, ""),
+        ("Total Kernel Package Entries (additive)", total_k, ""),
+        ("Distinct Non-Kernel Packages", dist_nk, ""),
+        ("Distinct Kernel Packages", dist_k, ""),
+    ]
+    if with_ubuntu:
+        rows += [
+            (f"PPA older than archive ({series})", stats.get("older", 0),
+             _pct(stats.get("older", 0), dist_nk)),
+            (f"PPA same as archive ({series})", stats.get("same", 0),
+             _pct(stats.get("same", 0), dist_nk)),
+            (f"PPA newer than archive ({series})", stats.get("newer", 0),
+             _pct(stats.get("newer", 0), dist_nk)),
+            (f"PPA only (NOT in archive {series})", stats.get("only", 0),
+             _pct(stats.get("only", 0), dist_nk)),
+        ]
+        if stats.get("lts_series"):
+            rows.append((f"... of which via {stats['lts_series']} LTS fallback",
+                         stats.get("lts_matched", 0), _pct(stats.get("lts_matched", 0), dist_nk)))
+    return ["Metric", "Count", "Percentage"], rows
+
+
+def _per_ppa_csv_rows(per_ppa):
+    """Return (header, rows) for the PER-PPA BREAKDOWN part of the report CSV.
+
+    One row per PPA with raw counts plus each comparison's share of that PPA's
+    own non-kernel packages (the same percentages the text report shows).
+    """
+    header = ["PPA", "Non-Kernel", "Kernel", "PPA older", "PPA same", "PPA newer", "PPA only",
+              "PPA older %", "PPA same %", "PPA newer %", "PPA only %"]
+    keys = ("ppa_older", "ppa_same", "ppa_newer", "ppa_only")
+    rows = []
+    for e in per_ppa:
+        nk = e.get("non_kernel", 0)
+        has = all(k in e for k in keys)
+        vals = [e[k] for k in keys] if has else [""] * 4
+        pcts = [_pct(v, nk) for v in vals] if has else [""] * 4
+        rows.append([e.get("ppa", ""), nk, e.get("kernel", 0)] + vals + pcts)
+    return header, rows
+
+
+def write_report_csv(path, series, stats, per_ppa, with_ubuntu, mode="today",
+                     reporting_date=None, lts_series=None):
+    """Write the OVERALL METRICS and PER-PPA BREAKDOWN as a CSV file.
+
+    Layout: a few identification lines, the OVERALL METRICS block
+    (Metric,Count,Percentage), a blank line, then the PER-PPA BREAKDOWN table.
+    *stats* is the same dict the text report is rendered from, so the numbers
+    always match what is printed.
+    """
+    overall_header, overall_rows = _overall_csv_rows(series, stats, with_ubuntu)
+    per_header, per_rows = _per_ppa_csv_rows(per_ppa)
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["Tool", f"{APP_NAME} {TOOL_VERSION}"])
+        w.writerow(["Ubuntu Series", series])
+        if with_ubuntu and lts_series:
+            w.writerow(["LTS Fallback Series", lts_series])
+        w.writerow(["Mode", mode])
+        if reporting_date:
+            w.writerow(["Reporting Date", str(reporting_date)])
+        w.writerow([])
+        w.writerow(["OVERALL METRICS", "", ""])
+        w.writerow(overall_header)
+        w.writerows(overall_rows)
+        w.writerow([])
+        pad = [""] * (len(per_header) - 1)
+        w.writerow(["PER-PPA BREAKDOWN"] + pad)
+        w.writerow(per_header)
+        w.writerows(per_rows)
+
+
 def _write_report_header(series_label, rep_date_str):
     """Write the shared REPORTING PHASE header block."""
     exec_date = datetime.now().strftime("%Y-%m-%d - %H:%M:%S")
@@ -2115,6 +2210,7 @@ def _report_from_in_memory(results, series="stonking", target_date_str="today",
     _write_memory_overall(series, stats, with_ubuntu)
     _write_per_ppa_breakdown(stats["per_ppa"], with_ubuntu=with_ubuntu)
     _write_overlap_section(stats["shared"])
+    _maybe_write_report_csv(series, stats, with_ubuntu, udata)
 
 
 def _load_csv_report_rows(csv_path, is_historical, target_dt):
@@ -2272,6 +2368,7 @@ def _report_from_csv(csv_path, series="stonking", target_date_str="today", as_js
     _write_csv_overall(series, stats)
     _write_per_ppa_breakdown(stats["per_ppa"])
     _write_overlap_section(stats["shared"])
+    _maybe_write_report_csv(series, stats, True, udata)
 
 
 def get_last_n_quarters(n=4, now_dt=None, lts_override=None, lts_enabled=True):
@@ -2499,6 +2596,35 @@ def _quarters_report_text(csv_path, n, cov, q_metrics, include_current_quarter=F
     return "\n".join(lines) + "\n"
 
 
+def _quarters_csv_rows(q_metrics):
+    """Return (header, rows) for the quarterly trend table as CSV rows."""
+    header = ["Quarter", "Ubuntu Series", "LTS Series", "Source", "Non-Kernel", "PPA older",
+              "PPA same", "PPA newer", "PPA only", "Kernel", "Partial", "Period Start", "As Of Date"]
+    rows = []
+    for m in q_metrics:
+        rows.append([
+            m["label"], m["series"], m.get("lts_series") or "", m["series_source"], m["total_nk"],
+            m["c_older"], m["c_same"], m["c_newer"], m["c_only"], m["total_k"],
+            "yes" if m.get("partial") else "no", m.get("start_dt_str") or "", m["end_dt_str"],
+        ])
+    return header, rows
+
+
+def write_quarters_csv(path, csv_path, n, q_metrics, include_current_quarter=False):
+    """Write the N-quarter trend table (one row per quarter) as a CSV file."""
+    header, rows = _quarters_csv_rows(q_metrics)
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["Tool", f"{APP_NAME} {TOOL_VERSION}"])
+        w.writerow(["Mode", f"last {n} quarters" + (" + current quarter (in progress)"
+                                                   if include_current_quarter else "")])
+        w.writerow(["Source CSV", os.path.basename(csv_path)])
+        w.writerow([])
+        w.writerow([f"{n}-QUARTER TREND SUMMARY"] + [""] * (len(header) - 1))
+        w.writerow(header)
+        w.writerows(rows)
+
+
 def build_last_quarters_report(csv_path, n=4, outdir=".", write_files=True, as_json=False,
                                include_current_quarter=False, lts_override=None, lts_enabled=True):
     """Build and print an N-quarter comparison report from a detailed CSV file.
@@ -2544,7 +2670,29 @@ def build_last_quarters_report(csv_path, n=4, outdir=".", write_files=True, as_j
         with open(report_path, "w", encoding="utf-8") as fh:
             fh.write(out)
         sys.stderr.write(f"Wrote quarterly report: {report_path}\n")
+        csv_report_path = os.path.join(outdir, QUARTERS_CSV_NAME)
+        write_quarters_csv(csv_report_path, csv_path, n, q_metrics, include_current_quarter)
+        sys.stderr.write(f"Wrote quarterly CSV report: {csv_report_path}\n")
     return out
+
+
+def _maybe_write_report_csv(series, stats, with_ubuntu, udata):
+    """Write the report CSV (overall metrics + per-PPA breakdown) unless files are off.
+
+    The report's CLI args (outdir / --no-files) are carried on *udata* via the
+    'report_args' field; nothing is written when they are absent (library use).
+    """
+    args = getattr(udata, "report_args", None)
+    if not args or getattr(args, "no_files", False):
+        return None
+    os.makedirs(args.outdir, exist_ok=True)
+    path = os.path.join(args.outdir, REPORT_CSV_NAME.format(
+        timestamp=datetime.now().strftime("%Y%m%d_%H:%M:%S")))
+    write_report_csv(path, series, stats, stats["per_ppa"], with_ubuntu,
+                     mode=stats.get("mode"), reporting_date=stats.get("reporting_date"),
+                     lts_series=stats.get("lts_series"))
+    sys.stderr.write(f"Wrote report CSV: {path}\n")
+    return path
 
 
 def run_report_phase(args, results=None, ubuntu_info=None):
@@ -2581,7 +2729,8 @@ def run_report_phase(args, results=None, ubuntu_info=None):
 
     if results is not None:
         udata = UbuntuData(info=ubuntu_info, archive=archive, series_seen=series_seen,
-                           scan_series=scan_series, lts_series=lts_series)
+                           scan_series=scan_series, lts_series=lts_series,
+                           report_args=args)
         return _report_from_in_memory(results, series=series,
                                       target_date_str=target_date_str, as_json=as_json, udata=udata)
 
@@ -2589,7 +2738,7 @@ def run_report_phase(args, results=None, ubuntu_info=None):
         sys.exit("ERROR: no scan data files found in " + os.path.abspath(args.outdir) + " for report phase.")
     sys.stderr.write(f"Loading report data from latest CSV: {latest_csv}\n")
     udata = UbuntuData(archive=archive, series_seen=series_seen, scan_series=scan_series,
-                       lts_series=lts_series)
+                       lts_series=lts_series, report_args=args)
     return _report_from_csv(latest_csv, series=series,
                             target_date_str=target_date_str, as_json=as_json, udata=udata)
 

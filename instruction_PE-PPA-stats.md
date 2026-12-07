@@ -208,6 +208,7 @@ Options: `--ppas owner/archive,...`, `--extra-ppas owner/archive,...`,
 Outputs (in `--outdir`, default current directory):
 - `pe-ppa-package-details_YYYYMMDD_HH:MM:SS.csv` — single detailed row-per-package table (PPA, package name, type, PPA version, Ubuntu release version, comparison status).
 - `pe-ppa-package-counts_YYYYMMDD_HH:MM:SS.txt` — method note, summary table, full package version lists, Ubuntu archive check summary, and NOTES section.
+- `pe-ppa-package-report_YYYYMMDD_HH:MM:SS.csv` — report phase as CSV: OVERALL METRICS (metric, count, percentage) + PER-PPA BREAKDOWN (counts and percentages per PPA); `--lastyear`/`--last-n-quarters` write the quarterly table to `pe-ppa-package-report_lastquarters.csv`.
 
 Exit status:
 - `0` — success.

@@ -10,6 +10,9 @@ It prints a summary table and writes report files:
 - `pe-ppa-package-counts_YYYYMMDD_HH:MM:SS.txt` — summary table + full package version lists + notes.
 - `pe-ppa-package-meta_YYYYMMDD_HH:MM:SS.json` — metadata side-car (provenance/quality).
 - `pe-ppa-package-archive_YYYYMMDD_HH:MM:SS.json` — multi-series archive snapshot (only when the primary Launchpad API path captured it; see below).
+- `pe-ppa-package-report_YYYYMMDD_HH:MM:SS.csv` — the REPORTING PHASE numbers as CSV: the OVERALL METRICS
+  (metric, count, percentage) followed by the PER-PPA BREAKDOWN (counts and percentages per PPA).
+- `pe-ppa-package-report_lastquarters.csv` — the quarterly trend table (one row per quarter), written by `--lastyear` / `--last-n-quarters`.
 
 ## Features
 
@@ -108,6 +111,42 @@ The tool runs up to two phases — a **GATHERING** (scan) phase and a
                                 v
           exit code: 0 = ok | 1 = nothing analyzed | 2 = some PPAs skipped
 ```
+
+## Report CSV
+
+Besides the console output, the report phase writes
+`pe-ppa-package-report_<timestamp>.csv` next to the scan files (same `--outdir`,
+suppressed by `--no-files`):
+
+```text
+Tool,pe-ppa-package-stats 0.5.0
+Ubuntu Series,tenacious
+LTS Fallback Series,resolute
+Mode,today
+Reporting Date,2026-12-07
+
+OVERALL METRICS,,
+Metric,Count,Percentage
+Analyzed PPAs,13,
+...
+PPA same as archive (tenacious),35,15.7
+...
+
+PER-PPA BREAKDOWN,,,,,,,,,,
+PPA,Non-Kernel,Kernel,PPA older,PPA same,PPA newer,PPA only,PPA older %,PPA same %,PPA newer %,PPA only %
+canonical-nvidia/rtx-spark,43,2,3,35,3,2,7.0,81.4,7.0,4.7
+...
+```
+
+The numbers come from the same data the text report is printed from, so they
+always match it. The first block is one row per metric with its share of the
+distinct non-kernel packages; the second is one row per PPA with raw counts and
+each comparison's share of that PPA's own non-kernel packages. A `-r=YYYYMMDD`
+report adds a `Mode` of `historical` and the matching reporting date.
+
+The quarterly reports (`--lastyear`, `--last-n-quarters`, optionally with
+`-icq`) write the same table as `pe-ppa-package-report_lastquarters.csv`, one
+row per quarter.
 
 ## Ubuntu archive lookups & historical accuracy
 
@@ -298,7 +337,7 @@ add PPAs on top of whichever list is in effect with `--extra-ppas`.
 | `--ppas-file PATH` | Plain-text PPA list to use instead of `--ppas` (default: `ppas.conf` next to the script). |
 | `--anonymous` | Query anonymously (public PPAs only; private ones are skipped). |
 | `--outdir DIR` | Directory for the output files (default: current directory). |
-| `--no-files` | Only print to stdout; do not write the csv/txt files. |
+| `--no-files` | Only print to stdout; do not write the csv/txt/json files. |
 | `--include-archived` | Also include PPAs whose display name says `(archived)`. |
 | `--ubuntu-series SERIES` | Ubuntu release series to check package availability against (default: automatically determined for the report date, e.g. `stonking`, `resolute`, `plucky`, `noble`). |
 | `--no-ubuntu-check` | Skip checking package availability in the Ubuntu archive. |
@@ -362,8 +401,8 @@ match the single-file CLI's shape).
 | `LICENSE` | GNU GPL v3.0. |
 | `README.md` | This file. |
 
-> The generated `pe-ppa-package-details_*.csv` / `pe-ppa-package-counts_*.txt` are report
-> output and are intentionally git-ignored.
+> The generated `pe-ppa-package-*` scan/report files (CSV/JSON/TXT) are output and
+> intentionally git-ignored.
 
 ## License
 
