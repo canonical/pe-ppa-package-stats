@@ -155,7 +155,7 @@ def normalize_version(version, markers=()):
 
 
 APP_NAME = "pe-ppa-package-stats"
-TOOL_VERSION = "0.5.1"
+TOOL_VERSION = "0.5.2"
 CSV_DETAILS_NAME = "pe-ppa-package-details_{timestamp}.csv"
 META_NAME = "pe-ppa-package-meta_{timestamp}.json"
 ARCHIVE_NAME = "pe-ppa-package-archive_{timestamp}.json"
