@@ -17,6 +17,13 @@ It prints summary tables and (by default) writes timestamped files per scan:
 The PPA list analyzed is read from ppas.conf (next to this script, one
 "owner/archive" per line, '#' comments allowed) unless --ppas is given.
 
+Which PPAs belong in that list: take them from the maintained PPA overview
+document (Canonical; opens with your work account):
+  https://docs.google.com/document/d/1l-8axM_-HKXEO3h86P1V3bcTbeId-Wu9J-uak8VCZn8
+Copy the "owner/archive" pairs from there into ppas.conf. The script cannot
+read that document itself (it is not publicly accessible), so keep ppas.conf
+in sync with it by hand.
+
 Examples:
   ./pe_ppa_package_stats.py <user>
   ./pe_ppa_package_stats.py --anonymous -a
@@ -66,6 +73,9 @@ except ImportError as _exc:  # pragma: no cover - only hit without the dependenc
     ) from _exc
 
 PPA_CONFIG_NAME = "ppas.conf"
+# Maintained overview of the PPAs that belong in ppas.conf. Not machine-readable
+# (the document needs a work account), so it is synced into ppas.conf by hand.
+PPA_OVERVIEW_URL = "https://docs.google.com/document/d/1l-8axM_-HKXEO3h86P1V3bcTbeId-Wu9J-uak8VCZn8"
 KERNEL_RE = re.compile(r'^(linux($|-)|flash-kernel($|-))')
 BORDERLINE_RE = re.compile(r'(-modules$|^nvidia-graphics-drivers)')
 
@@ -241,8 +251,9 @@ def load_ppa_list(path):
 # ---------------------------------------------------------------------------
 def _ppa_list_epilog(default_ppas_file):
     """Build the epilog line(s) describing the ppas.conf-backed PPA list."""
-    header = (f"PPA list (read from {default_ppas_file} when --ppas is not "
-              "given; override the file with --ppas-file):")
+    header = (f"PPA list (read from {default_ppas_file} when --ppas is not given; "
+              "override the file with --ppas-file).\n"
+              f"Keep it in sync with the PPA overview document:\n  {PPA_OVERVIEW_URL}")
     try:
         ppa_list = load_ppa_list(default_ppas_file)
     except OSError as exc:

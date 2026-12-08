@@ -320,6 +320,13 @@ blank lines and `#` comments ignored. Edit that file to add/remove PPAs — no
 need to touch the script. Override its location with `--ppas-file PATH`, or
 add PPAs on top of whichever list is in effect with `--extra-ppas`.
 
+**Which PPAs belong in the list:** take them from the maintained PPA overview
+document (Canonical; opens with your work account):
+<https://docs.google.com/document/d/1l-8axM_-HKXEO3h86P1V3bcTbeId-Wu9J-uak8VCZn8>.
+Copy the `owner/archive` pairs from there into `ppas.conf`. That
+document is not publicly readable, so the script cannot fetch the list itself:
+`ppas.conf` has to be kept in sync with it by hand.
+
 ### Options
 
 | Option | Description |
@@ -391,7 +398,7 @@ match the single-file CLI's shape).
 | File | Purpose |
 | --- | --- |
 | `pe_ppa_package_stats.py` | The CLI tool. |
-| `ppas.conf` | The PPA list analyzed by default (one `owner/archive` per line). |
+| `ppas.conf` | The PPA list analyzed by default (one `owner/archive` per line); kept in sync by hand with the [PPA overview document](https://docs.google.com/document/d/1l-8axM_-HKXEO3h86P1V3bcTbeId-Wu9J-uak8VCZn8). |
 | `test_pe_ppa_package_stats.py` | Unit tests (stdlib `unittest`). |
 | `.pylintrc` | Pylint configuration keeping both files at 10/10. |
 | `requirements.txt` | Runtime dependency pin. |

@@ -594,6 +594,22 @@ class LoadPpaListTests(unittest.TestCase):
         with self.assertRaises(OSError):
             pps.load_ppa_list("/nonexistent/ppas.conf")
 
+    def test_help_and_config_point_to_the_ppa_overview_document(self):
+        from contextlib import redirect_stdout
+        # --help (module docstring + epilog) and the ppas.conf header comment name
+        # the document the PPA list is maintained in.
+        buf = io.StringIO()
+        with redirect_stdout(buf), self.assertRaises(SystemExit):
+            pps.parse_args(["--help"])
+        self.assertEqual(buf.getvalue().count(pps.PPA_OVERVIEW_URL), 2)
+        with open(pps.default_ppa_config_path(), encoding="utf-8") as fh:
+            conf = fh.read()
+        self.assertTrue(any(line.lstrip().startswith("#") and pps.PPA_OVERVIEW_URL in line
+                            for line in conf.splitlines()), "URL must sit on a comment line")
+        # Below the header comment, no PPA entry may carry the URL.
+        entries = [ln.split("#", 1)[0].strip() for ln in conf.splitlines()]
+        self.assertFalse(any(pps.PPA_OVERVIEW_URL in e for e in entries))
+
     def test_default_config_path_is_ppas_conf_next_to_script(self):
         import os
         path = pps.default_ppa_config_path()
